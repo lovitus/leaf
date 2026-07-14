@@ -467,6 +467,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_total_outage_never_changes_the_pinned_actor() {
+        let state = stable(2);
+        let start = Instant::now();
+        state.enter_outage(start).await;
+        for attempt in 0..OUTAGE_MAX_ATTEMPTS {
+            state
+                .record_outage_probe_failure(start + Duration::from_secs(u64::from(attempt + 1)))
+                .await;
+        }
+        assert_eq!(state.selected().await, 0);
+        assert_eq!(state.failure_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn backup_only_recovery_still_requires_three_differential_rounds() {
+        let state = stable(2);
+        let start = Instant::now();
+        for offset in [0, 15] {
+            state
+                .enter_outage(start + Duration::from_secs(offset))
+                .await;
+            state
+                .record_outage_probe_success(1, start + Duration::from_secs(offset))
+                .await;
+            assert_eq!(state.selected().await, 0);
+        }
+        state.enter_outage(start + Duration::from_secs(30)).await;
+        state
+            .record_outage_probe_success(1, start + Duration::from_secs(30))
+            .await;
+        assert_eq!(state.selected().await, 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_actor_success_clears_degradation_evidence() {
+        let state = stable(2);
+        let start = Instant::now();
+        state.record_differential_success(0, 1, start).await;
+        state
+            .record_differential_success(0, 1, start + Duration::from_secs(15))
+            .await;
+        assert_eq!(state.failure_count().await, 2);
+
+        state.record_selected_success(0).await;
+        assert_eq!(state.failure_count().await, 0);
+        assert_eq!(state.selected().await, 0);
+    }
+
+    #[tokio::test]
     async fn recovery_requires_three_spaced_successes() {
         let state = stable(2);
         let start = Instant::now();
