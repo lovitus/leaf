@@ -350,7 +350,6 @@ impl DomainMatcher {
         DomainMatcher {
             #[cfg(not(feature = "regex"))]
             keywords: keywords.into_iter().collect(),
-            keywords,
             suffixes,
             full,
             #[cfg(feature = "regex")]
