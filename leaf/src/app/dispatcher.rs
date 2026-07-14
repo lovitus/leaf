@@ -240,7 +240,7 @@ impl Dispatcher {
 
         let outbound = {
             let router = self.router.read().await;
-            match router.pick_route(sess).await {
+            match router.pick_route(&sess).await {
                 Ok(Some(tag)) => {
                     debug!(
                         "picked route out={} src={} dst={}",
