@@ -12,6 +12,8 @@ use maxminddb::geoip2::Country;
 use maxminddb::Mmap;
 #[cfg(feature = "rule-process-name")]
 use regex::Regex;
+#[cfg(feature = "regex")]
+use regex::{RegexSet, RegexSetBuilder};
 use tracing::{debug, warn};
 
 use crate::app::SyncDnsClient;
@@ -280,21 +282,26 @@ impl Condition for PortRangeMatcher {
 }
 
 struct DomainMatcher {
+    #[cfg(not(feature = "regex"))]
     keywords: Vec<String>,
     suffixes: HashSet<String>,
     full: HashSet<String>,
+    #[cfg(feature = "regex")]
+    regexes: Option<RegexSet>,
 }
 
 impl DomainMatcher {
     fn new(domains: &mut [config::router::rule::Domain]) -> Self {
-        let mut keywords = Vec::new();
+        let mut keywords = HashSet::new();
         let mut suffixes = HashSet::new();
         let mut full = HashSet::new();
+        #[cfg(feature = "regex")]
+        let mut regex_patterns = Vec::new();
         for rr_domain in domains.iter_mut() {
             let filter = std::mem::take(&mut rr_domain.value);
             match rr_domain.type_.unwrap() {
                 config::router::rule::domain::Type::PLAIN => {
-                    keywords.push(filter.to_ascii_lowercase());
+                    keywords.insert(filter.to_ascii_lowercase());
                 }
                 config::router::rule::domain::Type::DOMAIN => {
                     suffixes.insert(filter.to_ascii_lowercase());
@@ -302,12 +309,52 @@ impl DomainMatcher {
                 config::router::rule::domain::Type::FULL => {
                     full.insert(filter.to_ascii_lowercase());
                 }
+                config::router::rule::domain::Type::REGEX => {
+                    #[cfg(feature = "regex")]
+                    regex_patterns.push(filter);
+                    #[cfg(not(feature = "regex"))]
+                    warn!("regex domain matcher is unavailable in this build");
+                }
             }
         }
+        #[cfg(feature = "regex")]
+        let regexes = if regex_patterns.is_empty() && keywords.is_empty() {
+            None
+        } else {
+            regex_patterns.extend(keywords.into_iter().map(|keyword| regex::escape(&keyword)));
+            match build_domain_regex_set(&regex_patterns) {
+                Ok(regexes) => Some(regexes),
+                Err(error) => {
+                    warn!("invalid regex domain matcher set: {}", error);
+                    let valid = regex_patterns
+                        .into_iter()
+                        .filter(|pattern| {
+                            match regex::RegexBuilder::new(pattern)
+                                .case_insensitive(true)
+                                .build()
+                            {
+                                Ok(_) => true,
+                                Err(error) => {
+                                    warn!("invalid regex domain matcher [{}]: {}", pattern, error);
+                                    false
+                                }
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    (!valid.is_empty()).then(|| {
+                        build_domain_regex_set(&valid).expect("individually valid regex set")
+                    })
+                }
+            }
+        };
         DomainMatcher {
+            #[cfg(not(feature = "regex"))]
+            keywords: keywords.into_iter().collect(),
             keywords,
             suffixes,
             full,
+            #[cfg(feature = "regex")]
+            regexes,
         }
     }
 
@@ -334,8 +381,28 @@ impl DomainMatcher {
             suffix = &suffix[separator + 1..];
         }
 
-        self.keywords.iter().any(|keyword| domain.contains(keyword))
+        #[cfg(feature = "regex")]
+        if self
+            .regexes
+            .as_ref()
+            .is_some_and(|regexes| regexes.is_match(domain))
+        {
+            return true;
+        }
+
+        #[cfg(not(feature = "regex"))]
+        return self.keywords.iter().any(|keyword| domain.contains(keyword));
+
+        #[cfg(feature = "regex")]
+        false
     }
+}
+
+#[cfg(feature = "regex")]
+fn build_domain_regex_set(patterns: &[String]) -> Result<RegexSet, regex::Error> {
+    RegexSetBuilder::new(patterns)
+        .case_insensitive(true)
+        .build()
 }
 
 impl Condition for DomainMatcher {
@@ -644,6 +711,10 @@ mod tests {
                 "exact.example.net",
                 config::router::rule::domain::Type::FULL,
             ),
+            domain_rule(
+                r"^api-[0-9]+\.regex\.example$",
+                config::router::rule::domain::Type::REGEX,
+            ),
         ];
         let matcher = DomainMatcher::new(&mut rules);
 
@@ -655,6 +726,9 @@ mod tests {
         assert!(matcher.matches_domain("exact.example.net"));
         assert!(!matcher.matches_domain("www.exact.example.net"));
         assert!(matcher.matches_domain("contains-keyword.example"));
+        #[cfg(feature = "regex")]
+        assert!(matcher.matches_domain("api-42.regex.example"));
+        assert!(!matcher.matches_domain("api-x.regex.example"));
         assert!(!matcher.matches_domain("ordinary.example"));
     }
 

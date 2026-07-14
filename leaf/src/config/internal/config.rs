@@ -5165,6 +5165,8 @@ pub mod router {
                 DOMAIN = 1,
                 // @@protoc_insertion_point(enum_value:Router.Rule.Domain.Type.FULL)
                 FULL = 2,
+                // @@protoc_insertion_point(enum_value:Router.Rule.Domain.Type.REGEX)
+                REGEX = 3,
             }
 
             impl ::protobuf::Enum for Type {
@@ -5179,6 +5181,7 @@ pub mod router {
                         0 => ::std::option::Option::Some(Type::PLAIN),
                         1 => ::std::option::Option::Some(Type::DOMAIN),
                         2 => ::std::option::Option::Some(Type::FULL),
+                        3 => ::std::option::Option::Some(Type::REGEX),
                         _ => ::std::option::Option::None
                     }
                 }
@@ -5188,6 +5191,7 @@ pub mod router {
                         "PLAIN" => ::std::option::Option::Some(Type::PLAIN),
                         "DOMAIN" => ::std::option::Option::Some(Type::DOMAIN),
                         "FULL" => ::std::option::Option::Some(Type::FULL),
+                        "REGEX" => ::std::option::Option::Some(Type::REGEX),
                         _ => ::std::option::Option::None
                     }
                 }
@@ -5196,6 +5200,7 @@ pub mod router {
                     Type::PLAIN,
                     Type::DOMAIN,
                     Type::FULL,
+                    Type::REGEX,
                 ];
             }
 

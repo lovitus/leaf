@@ -294,6 +294,7 @@ message Router {
 				PLAIN = 0;
 				DOMAIN = 1;
 				FULL = 2;
+				REGEX = 3;
 			}
 
 			Type type = 1;

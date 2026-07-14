@@ -1550,14 +1550,11 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                     }
                 }
                 if let Some(ext_externals) = ext_rule.external.as_mut() {
-                    for ext_external in ext_externals.drain(0..) {
-                        match external_rule::add_external_rule(&mut rule, &ext_external) {
-                            Ok(_) => (),
-                            Err(e) => {
-                                println!("load external rule failed: {}", e);
-                            }
-                        }
+                    if let Err(error) = external_rule::add_external_rules(&mut rule, ext_externals)
+                    {
+                        println!("load external rule failed: {}", error);
                     }
+                    ext_externals.clear();
                 }
                 if let Some(ext_port_ranges) = ext_rule.port_range.as_mut() {
                     for ext_port_range in ext_port_ranges.drain(0..) {
