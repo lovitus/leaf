@@ -310,6 +310,8 @@ pub struct FailOverOutboundSettings {
     pub failover: Option<bool>,
     #[serde(rename = "fallbackCache", alias = "fallback_cache")]
     pub fallback_cache: Option<bool>,
+    #[serde(rename = "stableFailover", alias = "stable_failover")]
+    pub stable_failover: Option<bool>,
     #[serde(rename = "cacheSize", alias = "cache_size")]
     pub cache_size: Option<u32>,
     #[serde(rename = "cacheTimeout", alias = "cache_timeout")]
@@ -505,6 +507,8 @@ pub struct Rule {
     pub inbound_tag: Option<Vec<String>>,
     #[serde(rename = "processName", alias = "process_name")]
     pub process_name: Option<Vec<String>>,
+    #[serde(rename = "resolveDomain", alias = "resolve_domain")]
+    pub resolve_domain: Option<bool>,
     pub target: String,
 }
 
@@ -898,7 +902,7 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                                 _ => {
                                     return Err(anyhow::anyhow!(
                                         "invalid [tls inbound] settings: echConfig and echKey must be set together"
-                                    ))
+                                    ));
                                 }
                             }
                         }
@@ -1318,6 +1322,7 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         settings.check_interval = ext_settings.check_interval.unwrap_or(300); // 300 secs
                         settings.failover = ext_settings.failover.unwrap_or(true);
                         settings.fallback_cache = ext_settings.fallback_cache.unwrap_or(false);
+                        settings.stable_failover = ext_settings.stable_failover.unwrap_or(false);
                         settings.cache_size = ext_settings.cache_size.unwrap_or(256);
                         settings.cache_timeout = ext_settings.cache_timeout.unwrap_or(60); // 60 mins
                         let settings = settings.write_to_bytes().unwrap();
@@ -1481,11 +1486,13 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
     if let Some(ext_router) = config.router.as_mut() {
         let mut int_router = internal::Router::new();
         let mut rules = Vec::new();
+        let mut external_rule_cache = external_rule::ExternalRuleCache::default();
         if let Some(ext_rules) = ext_router.rules.as_mut() {
             for ext_rule in ext_rules.iter_mut() {
                 let mut rule = internal::router::Rule::new();
                 let target_tag = std::mem::take(&mut ext_rule.target);
                 rule.target_tag = target_tag;
+                rule.resolve_domain = ext_rule.resolve_domain.unwrap_or(false);
 
                 // handle FINAL rule first
                 if let Some(type_field) = &ext_rule.type_field {
@@ -1550,8 +1557,11 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                     }
                 }
                 if let Some(ext_externals) = ext_rule.external.as_mut() {
-                    if let Err(error) = external_rule::add_external_rules(&mut rule, ext_externals)
-                    {
+                    if let Err(error) = external_rule::add_external_rules_cached(
+                        &mut rule,
+                        ext_externals,
+                        &mut external_rule_cache,
+                    ) {
                         println!("load external rule failed: {}", error);
                     }
                     ext_externals.clear();

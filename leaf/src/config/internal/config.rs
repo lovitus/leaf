@@ -4191,6 +4191,8 @@ pub struct FailOverOutboundSettings {
     pub health_check_attempts: u32,
     // @@protoc_insertion_point(field:FailOverOutboundSettings.health_check_success_percentage)
     pub health_check_success_percentage: u32,
+    // @@protoc_insertion_point(field:FailOverOutboundSettings.stable_failover)
+    pub stable_failover: bool,
     // special fields
     // @@protoc_insertion_point(special_field:FailOverOutboundSettings.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -4269,6 +4271,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
                 136 => {
                     self.health_check_success_percentage = is.read_uint32()?;
                 },
+                144 => {
+                    self.stable_failover = is.read_bool()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -4332,6 +4337,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         if self.health_check_success_percentage != 0 {
             my_size += ::protobuf::rt::uint32_size(17, self.health_check_success_percentage);
         }
+        if self.stable_failover != false {
+            my_size += 2 + 1;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -4389,6 +4397,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         if self.health_check_success_percentage != 0 {
             os.write_uint32(17, self.health_check_success_percentage)?;
         }
+        if self.stable_failover != false {
+            os.write_bool(18, self.stable_failover)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -4423,6 +4434,7 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         self.health_check_wait = false;
         self.health_check_attempts = 0;
         self.health_check_success_percentage = 0;
+        self.stable_failover = false;
         self.special_fields.clear();
     }
 
@@ -4445,6 +4457,7 @@ impl ::protobuf::Message for FailOverOutboundSettings {
             health_check_wait: false,
             health_check_attempts: 0,
             health_check_success_percentage: 0,
+            stable_failover: false,
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance
@@ -4886,6 +4899,8 @@ pub mod router {
         pub inbound_tags: ::std::vec::Vec<::std::string::String>,
         // @@protoc_insertion_point(field:Router.Rule.process_names)
         pub process_names: ::std::vec::Vec<::std::string::String>,
+        // @@protoc_insertion_point(field:Router.Rule.resolve_domain)
+        pub resolve_domain: bool,
         // special fields
         // @@protoc_insertion_point(special_field:Router.Rule.special_fields)
         pub special_fields: ::protobuf::SpecialFields,
@@ -4937,6 +4952,9 @@ pub mod router {
                     66 => {
                         self.process_names.push(is.read_string()?);
                     },
+                    72 => {
+                        self.resolve_domain = is.read_bool()?;
+                    },
                     tag => {
                         ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                     },
@@ -4975,6 +4993,9 @@ pub mod router {
             for value in &self.process_names {
                 my_size += ::protobuf::rt::string_size(8, &value);
             };
+            if self.resolve_domain != false {
+                my_size += 1 + 1;
+            }
             my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
             self.special_fields.cached_size().set(my_size as u32);
             my_size
@@ -5005,6 +5026,9 @@ pub mod router {
             for v in &self.process_names {
                 os.write_string(8, &v)?;
             };
+            if self.resolve_domain != false {
+                os.write_bool(9, self.resolve_domain)?;
+            }
             os.write_unknown_fields(self.special_fields.unknown_fields())?;
             ::std::result::Result::Ok(())
         }
@@ -5030,6 +5054,7 @@ pub mod router {
             self.networks.clear();
             self.inbound_tags.clear();
             self.process_names.clear();
+            self.resolve_domain = false;
             self.special_fields.clear();
         }
 
@@ -5043,6 +5068,7 @@ pub mod router {
                 networks: ::std::vec::Vec::new(),
                 inbound_tags: ::std::vec::Vec::new(),
                 process_names: ::std::vec::Vec::new(),
+                resolve_domain: false,
                 special_fields: ::protobuf::SpecialFields::new(),
             };
             &instance

@@ -16,6 +16,7 @@ use tracing::{debug, trace, warn};
 use crate::{app::SyncDnsClient, proxy::*, session::*};
 
 pub mod datagram;
+mod stable;
 pub mod stream;
 
 pub use datagram::Handler as DatagramHandler;

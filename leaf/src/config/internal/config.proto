@@ -270,6 +270,9 @@ message FailOverOutboundSettings {
   // percentage, the outbound's RTT would be set to a timeout value, thus marks the
   // outbound as unavailable. Default 50.
 	uint32 health_check_success_percentage = 17;
+	// Keep the configured preference pinned and change it only after bounded,
+	// differential failure or recovery observations.
+	bool stable_failover = 18;
 }
 
 message SelectOutboundSettings {
@@ -314,6 +317,7 @@ message Router {
 		repeated string networks = 6;
 		repeated string inbound_tags = 7;
 		repeated string process_names = 8;
+		bool resolve_domain = 9;
 	}
 
 	repeated Rule rules = 1;

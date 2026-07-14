@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use aho_corasick::AhoCorasick;
 use anyhow::anyhow;
 use anyhow::Result;
 use async_recursion::async_recursion;
@@ -10,10 +11,10 @@ use cidr::IpCidr;
 use futures::TryFutureExt;
 use maxminddb::geoip2::Country;
 use maxminddb::Mmap;
-#[cfg(feature = "rule-process-name")]
+#[cfg(all(feature = "rule-process-name", not(feature = "regex")))]
 use regex::Regex;
 #[cfg(feature = "regex")]
-use regex::{RegexSet, RegexSetBuilder};
+use regex::{Regex, RegexSet, RegexSetBuilder};
 use tracing::{debug, warn};
 
 use crate::app::SyncDnsClient;
@@ -27,11 +28,16 @@ pub trait Condition: Send + Sync + Unpin {
 struct Rule {
     target: String,
     condition: Box<dyn Condition>,
+    resolve_domain: bool,
 }
 
 impl Rule {
-    fn new(target: String, condition: Box<dyn Condition>) -> Self {
-        Rule { target, condition }
+    fn new(target: String, condition: Box<dyn Condition>, resolve_domain: bool) -> Self {
+        Rule {
+            target,
+            condition,
+            resolve_domain,
+        }
     }
 }
 
@@ -282,12 +288,102 @@ impl Condition for PortRangeMatcher {
 }
 
 struct DomainMatcher {
-    #[cfg(not(feature = "regex"))]
-    keywords: Vec<String>,
+    keywords: DomainKeywordMatcher,
     suffixes: HashSet<String>,
     full: HashSet<String>,
     #[cfg(feature = "regex")]
-    regexes: Option<RegexSet>,
+    regexes: DomainRegexMatcher,
+}
+
+#[derive(Default)]
+struct DomainKeywordMatcher {
+    indexed: Option<AhoCorasick>,
+    fallback: Vec<String>,
+}
+
+impl DomainKeywordMatcher {
+    fn new(patterns: Vec<String>) -> Self {
+        if patterns.is_empty() {
+            return Self::default();
+        }
+        match AhoCorasick::new(&patterns) {
+            Ok(indexed) => Self {
+                indexed: Some(indexed),
+                fallback: Vec::new(),
+            },
+            Err(error) => {
+                // Preserve correctness for standalone Leaf users with data larger than the AC
+                // builder can represent. EasyTier's bounded policy resources should never take
+                // this exceptional linear fallback.
+                warn!(
+                    "domain keyword matcher is too large for Aho-Corasick; using linear fallback: {}",
+                    error
+                );
+                Self {
+                    indexed: None,
+                    fallback: patterns,
+                }
+            }
+        }
+    }
+
+    fn is_match(&self, domain: &str) -> bool {
+        self.indexed
+            .as_ref()
+            .is_some_and(|indexed| indexed.is_match(domain))
+            || self.fallback.iter().any(|keyword| domain.contains(keyword))
+    }
+}
+
+#[cfg(feature = "regex")]
+#[derive(Default)]
+struct DomainRegexMatcher {
+    sets: Vec<RegexSet>,
+    singles: Vec<Regex>,
+}
+
+#[cfg(feature = "regex")]
+impl DomainRegexMatcher {
+    const CHUNK_SIZE: usize = 64;
+
+    fn new(patterns: Vec<String>) -> Self {
+        let mut matcher = Self::default();
+        let mut valid = Vec::new();
+        for pattern in patterns {
+            match regex::RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+            {
+                Ok(regex) => valid.push((pattern, regex)),
+                Err(error) => warn!("invalid regex domain matcher [{}]: {}", pattern, error),
+            }
+        }
+
+        for chunk in valid.chunks(Self::CHUNK_SIZE) {
+            let patterns = chunk
+                .iter()
+                .map(|(pattern, _)| pattern.as_str())
+                .collect::<Vec<_>>();
+            match build_domain_regex_set(&patterns) {
+                Ok(set) => matcher.sets.push(set),
+                Err(error) => {
+                    warn!(
+                        "regex domain matcher chunk is too large; using bounded individual matchers: {}",
+                        error
+                    );
+                    matcher
+                        .singles
+                        .extend(chunk.iter().map(|(_, regex)| regex.clone()));
+                }
+            }
+        }
+        matcher
+    }
+
+    fn is_match(&self, domain: &str) -> bool {
+        self.sets.iter().any(|set| set.is_match(domain))
+            || self.singles.iter().any(|regex| regex.is_match(domain))
+    }
 }
 
 impl DomainMatcher {
@@ -317,43 +413,13 @@ impl DomainMatcher {
                 }
             }
         }
-        #[cfg(feature = "regex")]
-        let regexes = if regex_patterns.is_empty() && keywords.is_empty() {
-            None
-        } else {
-            regex_patterns.extend(keywords.into_iter().map(|keyword| regex::escape(&keyword)));
-            match build_domain_regex_set(&regex_patterns) {
-                Ok(regexes) => Some(regexes),
-                Err(error) => {
-                    warn!("invalid regex domain matcher set: {}", error);
-                    let valid = regex_patterns
-                        .into_iter()
-                        .filter(|pattern| {
-                            match regex::RegexBuilder::new(pattern)
-                                .case_insensitive(true)
-                                .build()
-                            {
-                                Ok(_) => true,
-                                Err(error) => {
-                                    warn!("invalid regex domain matcher [{}]: {}", pattern, error);
-                                    false
-                                }
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    (!valid.is_empty()).then(|| {
-                        build_domain_regex_set(&valid).expect("individually valid regex set")
-                    })
-                }
-            }
-        };
+        let keywords = DomainKeywordMatcher::new(keywords.into_iter().collect());
         DomainMatcher {
-            #[cfg(not(feature = "regex"))]
-            keywords: keywords.into_iter().collect(),
+            keywords,
             suffixes,
             full,
             #[cfg(feature = "regex")]
-            regexes,
+            regexes: DomainRegexMatcher::new(regex_patterns),
         }
     }
 
@@ -380,25 +446,20 @@ impl DomainMatcher {
             suffix = &suffix[separator + 1..];
         }
 
-        #[cfg(feature = "regex")]
-        if self
-            .regexes
-            .as_ref()
-            .is_some_and(|regexes| regexes.is_match(domain))
-        {
+        if self.keywords.is_match(domain) {
             return true;
         }
 
-        #[cfg(not(feature = "regex"))]
-        return self.keywords.iter().any(|keyword| domain.contains(keyword));
-
         #[cfg(feature = "regex")]
+        return self.regexes.is_match(domain);
+
+        #[cfg(not(feature = "regex"))]
         false
     }
 }
 
 #[cfg(feature = "regex")]
-fn build_domain_regex_set(patterns: &[String]) -> Result<RegexSet, regex::Error> {
+fn build_domain_regex_set(patterns: &[&str]) -> Result<RegexSet, regex::Error> {
     RegexSetBuilder::new(patterns)
         .case_insensitive(true)
         .build()
@@ -579,7 +640,7 @@ impl Router {
             }
 
             let tag = std::mem::take(&mut rr.target_tag);
-            rules.push(Rule::new(tag, Box::new(cond_and)));
+            rules.push(Rule::new(tag, Box::new(cond_and), rr.resolve_domain));
         }
     }
 
@@ -611,35 +672,88 @@ impl Router {
 
     #[async_recursion]
     pub async fn pick_route<'a>(&'a self, sess: &'a Session) -> Result<Option<&'a String>> {
-        let effective_dest = &sess.destination;
+        let routable_destination = sess
+            .destination_for_routing()
+            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
+        let domain_destination = routable_destination
+            .domain()
+            .map(|domain| (domain.to_owned(), routable_destination.port()));
+        drop(routable_destination);
+
+        let mut resolution_attempted = false;
+        let mut resolution_error = None;
+        let mut resolved_session = None;
         for rule in &self.rules {
             if rule.apply(sess) {
                 return Ok(Some(&rule.target));
             }
+
+            if let Some(resolved) = resolved_session.as_ref() {
+                if rule.apply(resolved) {
+                    return Ok(Some(&rule.target));
+                }
+                continue;
+            }
+
+            if !rule.resolve_domain
+                || resolution_attempted
+                || sess.skip_resolve
+                || domain_destination.is_none()
+            {
+                continue;
+            }
+
+            resolution_attempted = true;
+            let (domain, port) = domain_destination.as_ref().expect("checked above");
+            match self.dns_client.read().await.lookup(domain).await {
+                Ok(ips) if !ips.is_empty() => {
+                    let mut resolved = sess.clone();
+                    resolved.destination = SocksAddr::from((ips[0], *port));
+                    resolved.dns_sniffed_domain = None;
+                    resolved.tls_sniffed_domain = None;
+                    resolved.http_sniffed_domain = None;
+                    if rule.apply(&resolved) {
+                        return Ok(Some(&rule.target));
+                    }
+                    resolved_session = Some(resolved);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    debug!("resolve routing domain={} failed: {}", domain, error);
+                    resolution_error = Some(error.to_string());
+                }
+            }
         }
-        if effective_dest.is_domain() && self.domain_resolve && !sess.skip_resolve {
-            debug!("resolve routing domain={:?}", effective_dest.domain());
-            let ips = {
-                self.dns_client
+
+        if self.domain_resolve && !sess.skip_resolve && domain_destination.is_some() {
+            if !resolution_attempted {
+                let (domain, port) = domain_destination.as_ref().expect("checked above");
+                let ips = self
+                    .dns_client
                     .read()
                     .await
-                    .lookup(
-                        effective_dest
-                            .domain()
-                            .ok_or_else(|| anyhow!("illegal domain name"))?,
-                    )
-                    .map_err(|e| anyhow!("lookup failed: {}", e))
-                    .await?
-            };
-            if !ips.is_empty() {
-                let mut new_sess = sess.clone();
-                new_sess.destination = SocksAddr::from((ips[0], effective_dest.port()));
-                new_sess.dns_sniffed_domain = None;
-                new_sess.tls_sniffed_domain = None;
-                new_sess.http_sniffed_domain = None;
-                debug!("re-matching with resolved ip={}", ips[0]);
+                    .lookup(domain)
+                    .map_err(|error| anyhow!("lookup failed: {}", error))
+                    .await?;
+                if let Some(ip) = ips.first() {
+                    let mut resolved = sess.clone();
+                    resolved.destination = SocksAddr::from((*ip, *port));
+                    resolved.dns_sniffed_domain = None;
+                    resolved.tls_sniffed_domain = None;
+                    resolved.http_sniffed_domain = None;
+                    resolved_session = Some(resolved);
+                }
+            } else if let Some(error) = resolution_error {
+                return Err(anyhow!("lookup failed: {}", error));
+            }
+
+            if let Some(resolved) = resolved_session.as_ref() {
+                debug!(
+                    "re-matching with resolved destination={}",
+                    resolved.destination
+                );
                 for rule in &self.rules {
-                    if rule.apply(&new_sess) {
+                    if rule.apply(resolved) {
                         return Ok(Some(&rule.target));
                     }
                 }
@@ -651,7 +765,10 @@ impl Router {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::session::SocksAddr;
+    use tokio::sync::RwLock;
 
     use super::*;
 
@@ -663,6 +780,38 @@ mod tests {
         rule.value = value.to_owned();
         rule.type_ = protobuf::EnumOrUnknown::new(rule_type);
         rule
+    }
+
+    fn internal_ip_rule(target: &str, cidr: &str, resolve_domain: bool) -> config::router::Rule {
+        let mut rule = config::router::Rule::new();
+        rule.target_tag = target.to_owned();
+        rule.ip_cidrs.push(cidr.to_owned());
+        rule.resolve_domain = resolve_domain;
+        rule
+    }
+
+    fn internal_domain_rule(target: &str, domain: &str) -> config::router::Rule {
+        let mut rule = config::router::Rule::new();
+        rule.target_tag = target.to_owned();
+        rule.domains.push(domain_rule(
+            domain,
+            config::router::rule::domain::Type::FULL,
+        ));
+        rule
+    }
+
+    fn test_router(rules: Vec<config::router::Rule>) -> Router {
+        let mut dns = config::Dns::new();
+        dns.servers.push("direct:system".to_owned());
+        let mut ips = config::dns::Ips::new();
+        ips.values.push("203.0.113.7".to_owned());
+        dns.hosts.insert("resolve.example".to_owned(), ips);
+        let dns_client = Arc::new(RwLock::new(
+            crate::app::dns::DnsClient::new(&protobuf::MessageField::some(dns)).unwrap(),
+        ));
+        let mut router = config::Router::new();
+        router.rules = rules;
+        Router::new(&mut protobuf::MessageField::some(router), dns_client)
     }
 
     #[test]
@@ -732,6 +881,43 @@ mod tests {
     }
 
     #[test]
+    fn large_keyword_sets_use_the_indexed_matcher() {
+        let mut rules = (0..5_000)
+            .map(|index| {
+                domain_rule(
+                    &format!("keyword-{index}-needle"),
+                    config::router::rule::domain::Type::PLAIN,
+                )
+            })
+            .collect::<Vec<_>>();
+        let matcher = DomainMatcher::new(&mut rules);
+
+        assert!(matcher.keywords.indexed.is_some());
+        assert!(matcher.keywords.fallback.is_empty());
+        assert!(matcher.matches_domain("prefix-keyword-4999-needle.example"));
+        assert!(!matcher.matches_domain("ordinary.example"));
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn regexes_are_bounded_in_chunks_and_invalid_entries_do_not_panic() {
+        let mut rules = (0..130)
+            .map(|index| {
+                domain_rule(
+                    &format!(r"^api-{index}\.regex\.example$"),
+                    config::router::rule::domain::Type::REGEX,
+                )
+            })
+            .collect::<Vec<_>>();
+        rules.push(domain_rule("(", config::router::rule::domain::Type::REGEX));
+        let matcher = DomainMatcher::new(&mut rules);
+
+        assert_eq!(matcher.regexes.sets.len(), 3);
+        assert!(matcher.matches_domain("api-129.regex.example"));
+        assert!(!matcher.matches_domain("api-x.regex.example"));
+    }
+
+    #[test]
     fn test_ip_cidr_matcher() {
         let mut sess = Session::default();
 
@@ -760,5 +946,66 @@ mod tests {
 
         sess.destination = SocksAddr::from(("2001:db9::1".parse::<IpAddr>().unwrap(), 80));
         assert!(!m.apply(&sess));
+    }
+
+    #[tokio::test]
+    async fn per_rule_resolution_preserves_first_match_order() {
+        let session = Session {
+            destination: SocksAddr::Domain("resolve.example".to_owned(), 443),
+            ..Default::default()
+        };
+
+        let router = test_router(vec![
+            internal_domain_rule("domain-first", "resolve.example"),
+            internal_ip_rule("resolved-ip", "203.0.113.0/24", true),
+        ]);
+        assert_eq!(
+            router.pick_route(&session).await.unwrap().unwrap(),
+            "domain-first"
+        );
+
+        let router = test_router(vec![
+            internal_ip_rule("resolved-ip", "203.0.113.0/24", true),
+            internal_domain_rule("domain-second", "resolve.example"),
+        ]);
+        assert_eq!(
+            router.pick_route(&session).await.unwrap().unwrap(),
+            "resolved-ip"
+        );
+
+        let router = test_router(vec![
+            internal_ip_rule("resolved-miss", "198.51.100.0/24", true),
+            internal_domain_rule("domain-after-resolution", "resolve.example"),
+        ]);
+        assert_eq!(
+            router.pick_route(&session).await.unwrap().unwrap(),
+            "domain-after-resolution"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_resolve_does_not_trigger_lookup_but_reuses_an_existing_result() {
+        let session = Session {
+            destination: SocksAddr::Domain("resolve.example".to_owned(), 443),
+            ..Default::default()
+        };
+
+        let router = test_router(vec![
+            internal_ip_rule("no-resolve", "203.0.113.0/24", false),
+            internal_domain_rule("domain", "resolve.example"),
+        ]);
+        assert_eq!(
+            router.pick_route(&session).await.unwrap().unwrap(),
+            "domain"
+        );
+
+        let router = test_router(vec![
+            internal_ip_rule("trigger", "198.51.100.0/24", true),
+            internal_ip_rule("cached-no-resolve", "203.0.113.0/24", false),
+        ]);
+        assert_eq!(
+            router.pick_route(&session).await.unwrap().unwrap(),
+            "cached-no-resolve"
+        );
     }
 }

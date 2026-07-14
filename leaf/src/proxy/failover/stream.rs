@@ -7,10 +7,33 @@ use futures::future::{abortable, AbortHandle};
 use futures::FutureExt;
 use lru_time_cache::LruCache;
 use tokio::sync::{Mutex, Notify};
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 use tracing::{debug, trace};
 
 use crate::{app::SyncDnsClient, proxy::*, session::*};
+
+use super::stable::{RequestDecision, StableFailover};
+
+struct AttemptError {
+    error: io::Error,
+    actor_unavailable: bool,
+}
+
+impl AttemptError {
+    fn actor(error: io::Error) -> Self {
+        Self {
+            error,
+            actor_unavailable: true,
+        }
+    }
+
+    fn business(error: io::Error) -> Self {
+        Self {
+            error,
+            actor_unavailable: false,
+        }
+    }
+}
 
 pub struct Handler {
     actors: Vec<AnyOutboundHandler>,
@@ -24,6 +47,7 @@ pub struct Handler {
     health_check: bool,
     is_first_health_check_done: Arc<AtomicBool>,
     wait_for_health_check: Option<Arc<Notify>>,
+    stable: Option<StableFailover>,
 }
 
 impl Handler {
@@ -46,8 +70,16 @@ impl Handler {
         health_check_wait: bool,
         health_check_attempts: u32,
         health_check_success_percentage: u32,
+        stable_failover: bool,
+        stable_attempt_gate: Arc<Mutex<()>>,
         dns_client: SyncDnsClient,
     ) -> (Self, Vec<AbortHandle>) {
+        if stable_failover && health_check {
+            tracing::warn!(
+                "stable failover disables Leaf's RTT-sorting active health check for this group"
+            );
+        }
+        let health_check = health_check && !stable_failover;
         let mut abort_handles = Vec::new();
         let schedule = Arc::new(Mutex::new((0..actors.len()).collect()));
         let last_active = Arc::new(Mutex::new(Instant::now()));
@@ -89,7 +121,7 @@ impl Handler {
             (Mutex::new(None), None)
         };
 
-        let cache = if fallback_cache {
+        let cache = if fallback_cache && !stable_failover {
             Some(Arc::new(Mutex::new(
                 LruCache::with_expiry_duration_and_capacity(
                     Duration::from_secs(cache_timeout * 60),
@@ -100,6 +132,8 @@ impl Handler {
             None
         };
 
+        let stable =
+            stable_failover.then(|| StableFailover::new(actors.len(), stable_attempt_gate));
         (
             Handler {
                 actors,
@@ -113,9 +147,253 @@ impl Handler {
                 health_check,
                 is_first_health_check_done,
                 wait_for_health_check,
+                stable,
             },
             abort_handles,
         )
+    }
+
+    async fn attempt_actor(
+        &self,
+        actor_idx: usize,
+        sess: &Session,
+    ) -> Result<AnyStream, AttemptError> {
+        let actor = self
+            .actors
+            .get(actor_idx)
+            .ok_or_else(|| AttemptError::actor(io::Error::other("invalid actor index")))?;
+        let handler = actor.stream().map_err(AttemptError::actor)?;
+        let transport_failure_is_actor = matches!(
+            handler.connect_addr(),
+            OutboundConnect::Proxy(Network::Tcp, _, _)
+        );
+        let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
+        let transport = timeout_at(
+            deadline,
+            connect_stream_outbound(sess, self.dns_client.clone(), actor),
+        )
+        .await
+        .map_err(|error| {
+            let error = io::Error::new(io::ErrorKind::TimedOut, error);
+            if transport_failure_is_actor {
+                AttemptError::actor(error)
+            } else {
+                AttemptError::business(error)
+            }
+        })?
+        .map_err(|error| {
+            if transport_failure_is_actor {
+                AttemptError::actor(error)
+            } else {
+                AttemptError::business(error)
+            }
+        })?;
+        timeout_at(deadline, handler.handle(sess, None, transport))
+            .await
+            .map_err(|error| {
+                AttemptError::business(io::Error::new(io::ErrorKind::TimedOut, error))
+            })?
+            .map_err(AttemptError::business)
+    }
+
+    async fn compare_after_failure(
+        &self,
+        stable: &StableFailover,
+        sess: &Session,
+        failed: usize,
+        failed_error: AttemptError,
+    ) -> io::Result<AnyStream> {
+        let mut all_actor_unavailable = failed_error.actor_unavailable;
+        let mut last_error = Some(failed_error.error);
+        for actor in stable.comparison_order(failed) {
+            match self.attempt_actor(actor, sess).await {
+                Ok(stream) => {
+                    stable
+                        .record_differential_success(failed, actor, Instant::now())
+                        .await;
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    all_actor_unavailable &= error.actor_unavailable;
+                    last_error = Some(error.error);
+                }
+            }
+        }
+
+        if let Some(actor) = self.last_resort.as_ref() {
+            let attempt = async {
+                actor
+                    .stream()?
+                    .handle(
+                        sess,
+                        None,
+                        connect_stream_outbound(sess, self.dns_client.clone(), actor).await?,
+                    )
+                    .await
+            };
+            if let Ok(Ok(stream)) =
+                timeout(Duration::from_secs(self.fail_timeout as u64), attempt).await
+            {
+                return Ok(stream);
+            }
+        }
+
+        if all_actor_unavailable {
+            stable.enter_outage(Instant::now()).await;
+        } else {
+            stable.record_comparison_failure(Instant::now()).await;
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("all stable outbounds failed")))
+    }
+
+    async fn handle_stable(
+        &self,
+        stable: &StableFailover,
+        sess: &Session,
+    ) -> io::Result<AnyStream> {
+        let now = Instant::now();
+        match stable.decide(now).await {
+            RequestDecision::Reject => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "stable failover is waiting for its bounded recovery window",
+                ));
+            }
+            RequestDecision::ProbeOnly => {
+                let Some(_permit) = stable.try_attempt_gate() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "stable failover recovery probe is already running",
+                    ));
+                };
+                if !matches!(
+                    stable.decide(Instant::now()).await,
+                    RequestDecision::ProbeOnly
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "stable failover recovery state changed",
+                    ));
+                }
+                let selected = stable.selected().await;
+                let mut last_error = None;
+                for actor in stable.outage_probe_order(selected) {
+                    match self.attempt_actor(actor, sess).await {
+                        Ok(stream) => {
+                            stable
+                                .record_outage_probe_success(actor, Instant::now())
+                                .await;
+                            return Ok(stream);
+                        }
+                        Err(error) => last_error = Some(error.error),
+                    }
+                }
+                stable.record_outage_probe_failure(Instant::now()).await;
+                return Err(
+                    last_error.unwrap_or_else(|| io::Error::other("all stable outbounds failed"))
+                );
+            }
+            RequestDecision::Comparative {
+                selected,
+                provisional,
+            } => {
+                let Some(_permit) = stable.try_attempt_gate() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "stable failover comparison is already running",
+                    ));
+                };
+                if !matches!(
+                    stable.decide(Instant::now()).await,
+                    RequestDecision::Comparative {
+                        selected: current,
+                        provisional: current_provisional,
+                    } if current == selected && current_provisional == provisional
+                ) {
+                    return self
+                        .attempt_actor(stable.selected().await, sess)
+                        .await
+                        .map_err(|error| error.error);
+                }
+                stable.start_comparison(Instant::now()).await;
+                match self.attempt_actor(selected, sess).await {
+                    Ok(stream) => {
+                        stable.record_selected_success(selected).await;
+                        return Ok(stream);
+                    }
+                    Err(error) => {
+                        return self
+                            .compare_after_failure(stable, sess, selected, error)
+                            .await;
+                    }
+                }
+            }
+            RequestDecision::Active {
+                actor,
+                canonical,
+                recovery_probe,
+            } => {
+                if let Some(probe) = recovery_probe {
+                    if let Some(_permit) = stable.try_attempt_gate() {
+                        if matches!(
+                            stable.decide(Instant::now()).await,
+                            RequestDecision::Active {
+                                actor: current,
+                                canonical: current_canonical,
+                                recovery_probe: Some(current_probe),
+                            } if current == actor
+                                && current_canonical == canonical
+                                && current_probe == probe
+                        ) {
+                            match self.attempt_actor(probe, sess).await {
+                                Ok(stream) => {
+                                    stable
+                                        .record_differential_success(
+                                            canonical,
+                                            probe,
+                                            Instant::now(),
+                                        )
+                                        .await;
+                                    return Ok(stream);
+                                }
+                                Err(_) => stable.record_recovery_failure(Instant::now()).await,
+                            }
+                        }
+                    }
+                }
+
+                match self.attempt_actor(actor, sess).await {
+                    Ok(stream) => {
+                        stable.record_selected_success(actor).await;
+                        return Ok(stream);
+                    }
+                    Err(selected_error) => {
+                        if actor != canonical {
+                            return Err(selected_error.error);
+                        }
+                        let Some(_permit) = stable.try_attempt_gate() else {
+                            return Err(selected_error.error);
+                        };
+                        stable.start_comparison(Instant::now()).await;
+                        let current = stable.selected().await;
+                        let (failed, selected_error) = if current != canonical {
+                            match self.attempt_actor(current, sess).await {
+                                Ok(stream) => {
+                                    stable.record_selected_success(current).await;
+                                    return Ok(stream);
+                                }
+                                Err(error) => (current, error),
+                            }
+                        } else {
+                            (canonical, selected_error)
+                        };
+                        return self
+                            .compare_after_failure(stable, sess, failed, selected_error)
+                            .await;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -144,6 +422,10 @@ impl OutboundStreamHandler for Handler {
                 w.notified().await;
                 debug!("{} resumed", &sess.destination);
             }
+        }
+
+        if let Some(stable) = self.stable.as_ref() {
+            return self.handle_stable(stable, sess).await;
         }
 
         if let Some(cache) = &self.cache {

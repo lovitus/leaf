@@ -46,6 +46,7 @@ fn test_config() {
                         "8.8.8.8",
                         "8.8.4.4"
                     ],
+                    "resolveDomain": true,
                     "target": "direct_out"
                 },
                 {
@@ -90,7 +91,41 @@ fn test_config() {
     }
     "#;
 
-    assert!(crate::config::json::json_from_string(json_str).is_ok());
+    let config = crate::config::json::from_string(json_str).unwrap();
+    let router = config.router.as_ref().unwrap();
+    assert!(router.rules[0].resolve_domain);
+    assert!(!router.rules[1].resolve_domain);
+}
+
+#[test]
+fn stable_failover_is_encoded_for_the_runtime() {
+    let config = crate::config::json::from_string(
+        r#"{
+            "outbounds": [
+                { "tag": "direct", "protocol": "direct" },
+                {
+                    "tag": "stable",
+                    "protocol": "failover",
+                    "settings": {
+                        "actors": ["direct"],
+                        "healthCheck": false,
+                        "stableFailover": true
+                    }
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let outbound = config
+        .outbounds
+        .iter()
+        .find(|outbound| outbound.tag == "stable")
+        .unwrap();
+    let settings =
+        crate::config::internal::FailOverOutboundSettings::parse_from_bytes(&outbound.settings)
+            .unwrap();
+    assert!(settings.stable_failover);
+    assert!(!settings.health_check);
 }
 
 #[test]
