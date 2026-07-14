@@ -228,7 +228,7 @@ impl RuntimeManager {
         let mut config = config::from_file(config_path).map_err(Error::Config)?;
         app::logger::setup_logger(&config.log)?;
         self.router.write().await.reload(&mut config.router)?;
-        self.dns_client.write().await.reload(&config.dns)?;
+        self.dns_client.write().await.reload(&config.dns).await?;
         self.outbound_manager
             .write()
             .await

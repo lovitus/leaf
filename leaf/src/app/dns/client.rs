@@ -142,6 +142,7 @@ impl DnsClient {
         &self,
         doh: &DohResolver,
         bootstrap_addr: SocketAddr,
+        outbound_tag: Option<&str>,
     ) -> Result<AnyStream> {
         if doh.is_direct {
             let stream = TcpStream::connect(bootstrap_addr).await?;
@@ -160,10 +161,14 @@ impl DnsClient {
                     inbound_tag: "dnsclient".to_string(),
                     ..Default::default()
                 };
-                return dispatcher
-                    .dispatch_stream_outbound(sess)
-                    .await
-                    .map_err(|e| anyhow!("dispatch stream failed: {}", e));
+                let stream = if let Some(outbound_tag) = outbound_tag {
+                    dispatcher
+                        .dispatch_stream_outbound_to(sess, outbound_tag)
+                        .await
+                } else {
+                    dispatcher.dispatch_stream_outbound(sess).await
+                };
+                return stream.map_err(|e| anyhow!("dispatch stream failed: {}", e));
             }
             return Err(anyhow!("dispatcher is gone"));
         }
@@ -299,6 +304,7 @@ impl DnsClient {
         host: &str,
         resolver: &Resolver,
         doh: &DohResolver,
+        outbound_tag: Option<&str>,
     ) -> Result<(Message, Duration)> {
         for i in 0..*option::MAX_DNS_RETRIES {
             let start = tokio::time::Instant::now();
@@ -319,7 +325,10 @@ impl DnsClient {
                     continue;
                 }
             };
-            let stream = match self.connect_doh_tcp_stream(doh, bootstrap_addr).await {
+            let stream = match self
+                .connect_doh_tcp_stream(doh, bootstrap_addr, outbound_tag)
+                .await
+            {
                 Ok(stream) => stream,
                 Err(err) => {
                     debug!("connect doh stream failed: {}", err);
@@ -386,9 +395,10 @@ impl DnsClient {
         host: &str,
         resolver: &Resolver,
         doh: &DohResolver,
+        outbound_tag: Option<&str>,
     ) -> Result<CacheEntry> {
         let (resp, elapsed) = self
-            .query_doh_message(&request, host, resolver, doh)
+            .query_doh_message(&request, host, resolver, doh, outbound_tag)
             .await?;
         let mut ips = Vec::new();
         for ans in resp.answers() {
@@ -430,7 +440,7 @@ impl DnsClient {
         ty: RecordType,
     ) -> Result<EchCacheEntry> {
         let (resp, elapsed) = self
-            .query_doh_message(&request, host, resolver, doh)
+            .query_doh_message(&request, host, resolver, doh, None)
             .await?;
         let mut last_ttl = None;
         for ans in resp.answers() {
@@ -499,10 +509,10 @@ impl DnsClient {
         };
         let servers = Self::load_servers(dns)?;
         let hosts = Self::load_hosts(dns);
-        let ipv4_cache = Arc::new(TokioMutex::new(LruCache::<String, CacheEntry>::new(
+        let ipv4_cache = Arc::new(TokioMutex::new(LruCache::<CacheKey, CacheEntry>::new(
             NonZeroUsize::new(*option::DNS_CACHE_SIZE).unwrap(),
         )));
-        let ipv6_cache = Arc::new(TokioMutex::new(LruCache::<String, CacheEntry>::new(
+        let ipv6_cache = Arc::new(TokioMutex::new(LruCache::<CacheKey, CacheEntry>::new(
             NonZeroUsize::new(*option::DNS_CACHE_SIZE).unwrap(),
         )));
         let ech_cache = Arc::new(TokioMutex::new(LruCache::<String, EchCacheEntry>::new(
@@ -525,7 +535,7 @@ impl DnsClient {
         self.dispatcher.replace(dispatcher);
     }
 
-    pub fn reload(&mut self, dns: &protobuf::MessageField<crate::config::Dns>) -> Result<()> {
+    pub async fn reload(&mut self, dns: &protobuf::MessageField<crate::config::Dns>) -> Result<()> {
         let dns = if let Some(dns) = dns.as_ref() {
             dns
         } else {
@@ -535,6 +545,9 @@ impl DnsClient {
         let hosts = Self::load_hosts(dns);
         self.servers = servers;
         self.hosts = hosts;
+        self.ipv4_cache.lock().await.clear();
+        self.ipv6_cache.lock().await.clear();
+        self.ech_cache.lock().await.clear();
         if let Ok(mut selector) = self.selector_state.lock() {
             selector.primary_server = None;
             selector.last_reselect_at = None;
@@ -550,13 +563,14 @@ impl DnsClient {
         }
 
         // If the connected IP is not in the first place, we should optimize it.
-        let mut new_entry = if let Some(entry) = self.ipv4_cache.lock().await.get(&address) {
-            if !entry.ips.starts_with(&[connected_ip]) && entry.ips.contains(&connected_ip) {
-                entry.clone()
-            } else {
-                return;
-            }
-        } else {
+        let mut cache = self.ipv4_cache.lock().await;
+        let Some((key, mut new_entry)) = [false, true].into_iter().find_map(|direct| {
+            let key = CacheKey::new(&address, direct);
+            cache.get(&key).and_then(|entry| {
+                (!entry.ips.starts_with(&[connected_ip]) && entry.ips.contains(&connected_ip))
+                    .then(|| (key, entry.clone()))
+            })
+        }) else {
             return;
         };
 
@@ -565,7 +579,7 @@ impl DnsClient {
             trace!("updates DNS cache item from\n{:#?}", &new_entry);
             new_entry.ips.rotate_left(idx);
             trace!("to\n{:#?}", &new_entry);
-            self.ipv4_cache.lock().await.put(address, new_entry);
+            cache.put(key, new_entry);
             trace!("updated cache");
         }
     }
@@ -577,13 +591,14 @@ impl DnsClient {
         }
 
         // If the connected IP is not in the first place, we should optimize it.
-        let mut new_entry = if let Some(entry) = self.ipv6_cache.lock().await.get(&address) {
-            if !entry.ips.starts_with(&[connected_ip]) && entry.ips.contains(&connected_ip) {
-                entry.clone()
-            } else {
-                return;
-            }
-        } else {
+        let mut cache = self.ipv6_cache.lock().await;
+        let Some((key, mut new_entry)) = [false, true].into_iter().find_map(|direct| {
+            let key = CacheKey::new(&address, direct);
+            cache.get(&key).and_then(|entry| {
+                (!entry.ips.starts_with(&[connected_ip]) && entry.ips.contains(&connected_ip))
+                    .then(|| (key, entry.clone()))
+            })
+        }) else {
             return;
         };
 
@@ -592,7 +607,7 @@ impl DnsClient {
             trace!("updates DNS cache item from\n{:#?}", &new_entry);
             new_entry.ips.rotate_left(idx);
             trace!("to\n{:#?}", &new_entry);
-            self.ipv6_cache.lock().await.put(address, new_entry);
+            cache.put(key, new_entry);
             trace!("updated cache");
         }
     }
@@ -873,13 +888,13 @@ impl DnsClient {
 
     async fn resolve_with_server(
         &self,
-        is_direct: bool,
+        route: &DnsQueryRoute,
         request: Vec<u8>,
         host: &str,
         resolver: &Resolver,
     ) -> Result<CacheEntry> {
         let (socket, span) = match resolver {
-            Resolver::Server(server, _) if is_direct => {
+            Resolver::Server(server, _) if route.direct || resolver.is_direct() => {
                 debug!("direct lookup");
                 let socket = self.new_udp_socket(server).await?;
                 (
@@ -949,7 +964,9 @@ impl DnsClient {
                 });
             }
             Resolver::DoH(doh) => {
-                return self.query_with_doh(request, host, resolver, doh).await;
+                return self
+                    .query_with_doh(request, host, resolver, doh, route.outbound_tag.as_deref())
+                    .await;
             }
         };
 
@@ -966,7 +983,7 @@ impl DnsClient {
         ty: RecordType,
     ) -> Result<EchCacheEntry> {
         let (socket, span) = match resolver {
-            Resolver::Server(server, _) if is_direct => {
+            Resolver::Server(server, _) if is_direct || resolver.is_direct() => {
                 let socket = self.new_udp_socket(server).await?;
                 (
                     Box::new(StdOutboundDatagram::new(socket)) as Box<dyn OutboundDatagram>,
@@ -1054,7 +1071,7 @@ impl DnsClient {
 
     async fn query_task(
         &self,
-        is_direct: bool,
+        route: &DnsQueryRoute,
         request: Vec<u8>,
         host: &str,
         resolver: &Resolver,
@@ -1063,7 +1080,7 @@ impl DnsClient {
         let start = tokio::time::Instant::now();
         let res = match timeout(
             Duration::from_secs(*option::DNS_TIMEOUT),
-            self.resolve_with_server(is_direct, request, host, resolver),
+            self.resolve_with_server(route, request, host, resolver),
         )
         .await
         {
@@ -1125,8 +1142,7 @@ impl DnsClient {
         }
     }
 
-    async fn is_direct_outbound(&self, host: &str) -> Result<bool> {
-        let mut is_direct_outbound = false;
+    async fn query_route_for_host(&self, host: &str) -> Result<DnsQueryRoute> {
         if let Some(dispatcher_weak) = self.dispatcher.as_ref() {
             if let Some(dispatcher) = dispatcher_weak.upgrade() {
                 let dest = match SocksAddr::try_from((host.to_owned(), 0)) {
@@ -1138,12 +1154,17 @@ impl DnsClient {
                     skip_resolve: true,
                     ..Default::default()
                 };
-                if let Ok(Some(tag)) = dispatcher.router.read().await.pick_route(&sess).await {
-                    is_direct_outbound = dispatcher.is_direct_outbound(tag).await;
+                let tag = dispatcher
+                    .pick_outbound_tag(&sess)
+                    .await
+                    .map_err(|error| anyhow!("pick DNS route failed: {}", error))?;
+                if dispatcher.is_direct_outbound(&tag).await {
+                    return Ok(DnsQueryRoute::direct());
                 }
+                return Ok(DnsQueryRoute::proxy(Some(tag)));
             }
         }
-        Ok(is_direct_outbound)
+        Ok(DnsQueryRoute::proxy(None))
     }
 
     fn collect_servers(&self, is_direct_outbound: bool) -> Vec<&Resolver> {
@@ -1198,7 +1219,7 @@ impl DnsClient {
     #[async_recursion]
     async fn query_record_type(
         &self,
-        is_direct: bool,
+        route: &DnsQueryRoute,
         name: &Name,
         host: &str,
         ty: RecordType,
@@ -1209,14 +1230,13 @@ impl DnsClient {
             Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
         };
 
-        let is_direct_outbound = self.is_direct_outbound(host).await?;
-        let servers = self.collect_servers(is_direct_outbound);
+        let servers = self.collect_servers(route.direct);
         if servers.is_empty() {
             return Err(anyhow!("no dns servers available for query"));
         }
         if servers.len() == 1 {
             return self
-                .query_task(is_direct, msg_buf, host, servers[0], ty)
+                .query_task(route, msg_buf, host, servers[0], ty)
                 .await
                 .map(|(entry, _)| entry);
         }
@@ -1225,7 +1245,7 @@ impl DnsClient {
         let mut errors = Vec::new();
 
         match self
-            .query_task(is_direct, msg_buf.clone(), host, preferred, ty)
+            .query_task(route, msg_buf.clone(), host, preferred, ty)
             .await
         {
             Ok((entry, _)) => return Ok(entry),
@@ -1244,7 +1264,7 @@ impl DnsClient {
             if batch.len() == 1 {
                 let idx = batch[0];
                 match self
-                    .query_task(is_direct, msg_buf.clone(), host, servers[idx], ty)
+                    .query_task(route, msg_buf.clone(), host, servers[idx], ty)
                     .await
                 {
                     Ok((entry, _)) => {
@@ -1259,7 +1279,7 @@ impl DnsClient {
                     let resolver = servers[*idx];
                     let request = msg_buf.clone();
                     let t = async move {
-                        self.query_task(is_direct, request, host, resolver, ty)
+                        self.query_task(route, request, host, resolver, ty)
                             .await
                             .map(|(entry, _)| (*idx, entry))
                     };
@@ -1291,8 +1311,7 @@ impl DnsClient {
             Ok(b) => b,
             Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
         };
-        let is_direct_outbound = self.is_direct_outbound(host).await?;
-        let servers = self.collect_servers(is_direct_outbound);
+        let servers = self.collect_servers(is_direct);
         if servers.is_empty() {
             return Err(anyhow!("no dns servers available for query"));
         }
@@ -1429,13 +1448,14 @@ impl DnsClient {
         msg
     }
 
-    async fn cache_insert(&self, host: &str, entry: CacheEntry) {
+    async fn cache_insert(&self, host: &str, direct: bool, entry: CacheEntry) {
         if entry.ips.is_empty() {
             return;
         }
+        let key = CacheKey::new(host, direct);
         match entry.ips[0] {
-            IpAddr::V4(..) => self.ipv4_cache.lock().await.put(host.to_owned(), entry),
-            IpAddr::V6(..) => self.ipv6_cache.lock().await.put(host.to_owned(), entry),
+            IpAddr::V4(..) => self.ipv4_cache.lock().await.put(key, entry),
+            IpAddr::V6(..) => self.ipv6_cache.lock().await.put(key, entry),
         };
     }
 
@@ -1514,8 +1534,9 @@ impl DnsClient {
         result
     }
 
-    async fn get_cached(&self, host: &String) -> Result<Vec<IpAddr>> {
+    async fn get_cached(&self, host: &str, direct: bool) -> Result<Vec<IpAddr>> {
         let mut cached_ips = Vec::new();
+        let key = CacheKey::new(host, direct);
 
         let fetch_order = match (*crate::option::ENABLE_IPV6, *crate::option::PREFER_IPV6) {
             (true, true) => vec![&self.ipv6_cache, &self.ipv4_cache],
@@ -1525,7 +1546,7 @@ impl DnsClient {
 
         // Query caches in priority order
         for cache in fetch_order {
-            if let Some(entry) = cache.lock().await.get(host) {
+            if let Some(entry) = cache.lock().await.get(&key) {
                 if entry
                     .deadline
                     .checked_duration_since(Instant::now())
@@ -1564,7 +1585,18 @@ impl DnsClient {
             return Ok(vec![ip]);
         }
 
-        if let Ok(ips) = self.get_cached(host).await {
+        // Proxy endpoint/bootstrap lookups must never depend on the proxy they
+        // are trying to establish. Application lookups instead follow the
+        // first matching routing rule, matching Mihomo's separate resolver
+        // roles without exposing its full nameserver-policy surface.
+        let route = if is_direct {
+            DnsQueryRoute::direct()
+        } else {
+            self.query_route_for_host(host).await?
+        };
+        let use_direct_servers = route.direct;
+
+        if let Ok(ips) = self.get_cached(host, use_direct_servers).await {
             return Ok(ips);
         }
 
@@ -1580,6 +1612,7 @@ impl DnsClient {
                             .unwrap();
                         self.cache_insert(
                             host,
+                            use_direct_servers,
                             CacheEntry {
                                 ips: ips.clone(),
                                 deadline,
@@ -1601,9 +1634,9 @@ impl DnsClient {
 
         if *crate::option::ENABLE_IPV6 {
             let delay = Duration::from_millis(*crate::option::DNS_DUALSTACK_DELAY_MS);
-            let mut a_fut = Box::pin(self.query_record_type(is_direct, &name, host, RecordType::A));
+            let mut a_fut = Box::pin(self.query_record_type(&route, &name, host, RecordType::A));
             let mut aaaa_fut =
-                Box::pin(self.query_record_type(is_direct, &name, host, RecordType::AAAA));
+                Box::pin(self.query_record_type(&route, &name, host, RecordType::AAAA));
 
             let (first, second) = if *crate::option::PREFER_IPV6 {
                 self.dualstack_query(&mut aaaa_fut, &mut a_fut, delay)
@@ -1614,10 +1647,10 @@ impl DnsClient {
             };
 
             let mut ips = first.ips.clone();
-            self.cache_insert(host, first).await;
+            self.cache_insert(host, use_direct_servers, first).await;
             if let Some(second) = second {
                 ips.extend_from_slice(&second.ips);
-                self.cache_insert(host, second).await;
+                self.cache_insert(host, use_direct_servers, second).await;
             }
             if !ips.is_empty() {
                 return Ok(ips);
@@ -1626,10 +1659,10 @@ impl DnsClient {
         }
 
         let entry = self
-            .query_record_type(is_direct, &name, host, RecordType::A)
+            .query_record_type(&route, &name, host, RecordType::A)
             .await?;
         let ips = entry.ips.clone();
-        self.cache_insert(host, entry).await;
+        self.cache_insert(host, use_direct_servers, entry).await;
         if !ips.is_empty() {
             return Ok(ips);
         }

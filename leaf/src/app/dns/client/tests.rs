@@ -3,7 +3,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
-    use super::{DnsClient, Resolver, ServerSelectorState};
+    use super::{CacheEntry, DnsClient, Resolver, ServerSelectorState};
 
     fn new_client(servers: Vec<&str>) -> DnsClient {
         let mut dns = crate::config::Dns::new();
@@ -75,6 +75,16 @@ mod tests {
     }
 
     #[test]
+    fn direct_raw_resolver_is_marked_for_physical_socket_use() {
+        let resolver = DnsClient::parse_server("direct:223.5.5.5").unwrap();
+        assert!(resolver.is_direct());
+        match resolver {
+            Resolver::Server(addr, true) => assert_eq!(addr, "223.5.5.5:53".parse().unwrap()),
+            _ => panic!("unexpected resolver"),
+        }
+    }
+
+    #[test]
     fn load_servers_ignores_invalid_doh_value_if_any_valid_server_exists() {
         let mut dns = crate::config::Dns::new();
         dns.servers = vec![
@@ -118,6 +128,27 @@ mod tests {
     }
 
     #[test]
+    fn collect_servers_keeps_direct_and_proxy_sets_isolated_when_both_exist() {
+        let client = new_client(vec![
+            "direct:223.5.5.5",
+            "direct:doh:direct.example@223.5.5.5",
+            "doh:proxy.example@1.1.1.1",
+        ]);
+
+        assert_eq!(
+            collect_server_strings(&client, true),
+            vec![
+                "direct:223.5.5.5:53".to_string(),
+                "direct:doh:direct.example@223.5.5.5".to_string(),
+            ]
+        );
+        assert_eq!(
+            collect_server_strings(&client, false),
+            vec!["doh:proxy.example@1.1.1.1".to_string()]
+        );
+    }
+
+    #[test]
     fn collect_servers_fallback_to_normal_keeps_non_direct_doh() {
         let client = new_client(vec!["doh:normal.example", "1.1.1.1", "system"]);
         let selected = collect_server_strings(&client, true);
@@ -129,6 +160,66 @@ mod tests {
                 "system".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn dns_cache_isolated_between_direct_and_policy_resolution() {
+        let client = new_client(vec!["direct:223.5.5.5", "doh:proxy.example@1.1.1.1"]);
+        client
+            .cache_insert(
+                "shared.example",
+                true,
+                CacheEntry {
+                    ips: vec!["192.0.2.1".parse().unwrap()],
+                    deadline: std::time::Instant::now() + Duration::from_secs(60),
+                },
+            )
+            .await;
+        client
+            .cache_insert(
+                "shared.example",
+                false,
+                CacheEntry {
+                    ips: vec!["198.51.100.1".parse().unwrap()],
+                    deadline: std::time::Instant::now() + Duration::from_secs(60),
+                },
+            )
+            .await;
+
+        assert_eq!(
+            client.get_cached("shared.example", true).await.unwrap(),
+            vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            client.get_cached("shared.example", false).await.unwrap(),
+            vec!["198.51.100.1".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_reload_clears_resolver_scoped_cache() {
+        let mut client = new_client(vec!["direct:223.5.5.5", "doh:proxy.example@1.1.1.1"]);
+        client
+            .cache_insert(
+                "stale.example",
+                false,
+                CacheEntry {
+                    ips: vec!["198.51.100.2".parse().unwrap()],
+                    deadline: std::time::Instant::now() + Duration::from_secs(60),
+                },
+            )
+            .await;
+        let mut dns = crate::config::Dns::new();
+        dns.servers = vec![
+            "direct:223.5.5.5".to_string(),
+            "doh:new-proxy.example@9.9.9.9".to_string(),
+        ];
+        client
+            .reload(&protobuf::MessageField::some(dns))
+            .await
+            .unwrap();
+
+        assert!(client.get_cached("stale.example", false).await.is_err());
     }
 
     #[test]

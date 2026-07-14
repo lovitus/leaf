@@ -4,6 +4,43 @@ struct CacheEntry {
     pub deadline: Instant,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct CacheKey {
+    host: String,
+    direct: bool,
+}
+
+impl CacheKey {
+    fn new(host: &str, direct: bool) -> Self {
+        Self {
+            host: host.to_owned(),
+            direct,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DnsQueryRoute {
+    direct: bool,
+    outbound_tag: Option<String>,
+}
+
+impl DnsQueryRoute {
+    fn direct() -> Self {
+        Self {
+            direct: true,
+            outbound_tag: None,
+        }
+    }
+
+    fn proxy(outbound_tag: Option<String>) -> Self {
+        Self {
+            direct: false,
+            outbound_tag,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct EchCacheEntry {
     pub ech_config_list: String,
@@ -22,6 +59,15 @@ enum Resolver {
     Server(SocketAddr, bool),
     DoH(DohResolver),
     System(bool),
+}
+
+impl Resolver {
+    fn is_direct(&self) -> bool {
+        match self {
+            Self::Server(_, direct) | Self::System(direct) => *direct,
+            Self::DoH(doh) => doh.is_direct,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,8 +255,8 @@ pub struct DnsClient {
     dispatcher: Option<Weak<Dispatcher>>,
     servers: Vec<Resolver>,
     hosts: HashMap<String, Vec<IpAddr>>,
-    ipv4_cache: Arc<TokioMutex<LruCache<String, CacheEntry>>>,
-    ipv6_cache: Arc<TokioMutex<LruCache<String, CacheEntry>>>,
+    ipv4_cache: Arc<TokioMutex<LruCache<CacheKey, CacheEntry>>>,
+    ipv6_cache: Arc<TokioMutex<LruCache<CacheKey, CacheEntry>>>,
     ech_cache: Arc<TokioMutex<LruCache<String, EchCacheEntry>>>,
     ech_query_locks: Arc<TokioMutex<HashMap<String, Arc<TokioMutex<()>>>>>,
     selector_state: Arc<Mutex<ServerSelectorState>>,
