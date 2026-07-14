@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -75,24 +77,59 @@ impl Condition for MmdbMatcher {
 }
 
 struct IpCidrMatcher {
-    values: Vec<IpCidr>,
+    ipv4_ranges: Vec<(u32, u32)>,
+    ipv6_ranges: Vec<(u128, u128)>,
 }
 
 impl IpCidrMatcher {
     fn new(ips: &mut [String]) -> Self {
-        let mut cidrs = Vec::new();
+        let mut ipv4_ranges = Vec::new();
+        let mut ipv6_ranges = Vec::new();
         for ip in ips.iter_mut() {
             let ip = std::mem::take(ip);
             match ip.parse::<IpCidr>() {
-                Ok(cidr) => cidrs.push(cidr),
+                Ok(cidr) => match (cidr.first_address(), cidr.last_address()) {
+                    (IpAddr::V4(first), IpAddr::V4(last)) => {
+                        ipv4_ranges.push((u32::from(first), u32::from(last)));
+                    }
+                    (IpAddr::V6(first), IpAddr::V6(last)) => {
+                        ipv6_ranges.push((u128::from(first), u128::from(last)));
+                    }
+                    _ => unreachable!("CIDR address families must match"),
+                },
                 Err(err) => {
                     debug!("parsing cidr {} failed: {}", ip, err);
                 }
             }
             drop(ip);
         }
-        IpCidrMatcher { values: cidrs }
+        merge_overlapping_ranges(&mut ipv4_ranges);
+        merge_overlapping_ranges(&mut ipv6_ranges);
+        IpCidrMatcher {
+            ipv4_ranges,
+            ipv6_ranges,
+        }
     }
+}
+
+fn merge_overlapping_ranges<T: Copy + Ord>(ranges: &mut Vec<(T, T)>) {
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut merged = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some((_, previous_end)) = merged.last_mut() {
+            if start <= *previous_end {
+                *previous_end = (*previous_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
+fn range_contains<T: Copy + Ord>(ranges: &[(T, T)], value: T) -> bool {
+    let index = ranges.partition_point(|(start, _)| *start <= value);
+    index > 0 && value <= ranges[index - 1].1
 }
 
 impl Condition for IpCidrMatcher {
@@ -101,13 +138,14 @@ impl Condition for IpCidrMatcher {
             .destination_for_routing()
             .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
         if !destination.is_domain() {
-            for cidr in &self.values {
-                if let Some(ip) = destination.ip() {
-                    if cidr.contains(&ip) {
-                        debug!("[{}] matches ip-cidr [{}]", ip, &cidr);
-                        return true;
-                    }
-                }
+            let matched = match destination.ip() {
+                Some(IpAddr::V4(ip)) => range_contains(&self.ipv4_ranges, u32::from(ip)),
+                Some(IpAddr::V6(ip)) => range_contains(&self.ipv6_ranges, u128::from(ip)),
+                None => false,
+            };
+            if matched {
+                debug!("[{}] matches ip-cidr set", destination);
+                return true;
             }
         }
         false
@@ -241,137 +279,78 @@ impl Condition for PortRangeMatcher {
     }
 }
 
-struct DomainKeywordMatcher {
-    value: String,
-}
-
-impl DomainKeywordMatcher {
-    fn new(value: String) -> Self {
-        DomainKeywordMatcher { value }
-    }
-}
-
-impl Condition for DomainKeywordMatcher {
-    fn apply(&self, sess: &Session) -> bool {
-        let destination = sess
-            .destination_for_routing()
-            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
-        if destination.is_domain() {
-            if let Some(domain) = destination.domain() {
-                if domain.contains(&self.value) {
-                    debug!("[{}] matches domain keyword [{}]", domain, &self.value);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-struct DomainSuffixMatcher {
-    value: String,
-}
-
-impl DomainSuffixMatcher {
-    fn new(value: String) -> Self {
-        DomainSuffixMatcher { value }
-    }
-}
-
-// test if domain1 is a subdomain of domain2
-// examples:
-//   video.google.com vs google.com -> true
-//   video.google.com vs gle.com -> false
-//   google.com vs video.google.com -> false
-fn is_sub_domain(d1: &str, d2: &str) -> bool {
-    let d1_parts: Vec<&str> = d1.split('.').rev().collect();
-    let d2_parts: Vec<&str> = d2.split('.').rev().collect();
-    if d1_parts.len() < d2_parts.len() {
-        return false;
-    }
-    let d2_enum = d2_parts.iter().enumerate();
-    for (i, v) in d2_enum {
-        if &d1_parts[i] != v {
-            return false;
-        }
-    }
-    true
-}
-
-impl Condition for DomainSuffixMatcher {
-    fn apply(&self, sess: &Session) -> bool {
-        let destination = sess
-            .destination_for_routing()
-            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
-        if destination.is_domain() {
-            if let Some(domain) = destination.domain() {
-                if is_sub_domain(domain, &self.value) {
-                    debug!("[{}] matches domain suffix [{}]", domain, &self.value);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-struct DomainFullMatcher {
-    value: String,
-}
-
-impl DomainFullMatcher {
-    fn new(value: String) -> Self {
-        DomainFullMatcher { value }
-    }
-}
-
-impl Condition for DomainFullMatcher {
-    fn apply(&self, sess: &Session) -> bool {
-        let destination = sess
-            .destination_for_routing()
-            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
-        if destination.is_domain() {
-            if let Some(domain) = destination.domain() {
-                if domain == &self.value {
-                    debug!("{} matches domain [{}]", domain, &self.value);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
 struct DomainMatcher {
-    condition: Box<dyn Condition>,
+    keywords: Vec<String>,
+    suffixes: HashSet<String>,
+    full: HashSet<String>,
 }
 
 impl DomainMatcher {
     fn new(domains: &mut [config::router::rule::Domain]) -> Self {
-        let mut cond_or = ConditionOr::new();
+        let mut keywords = Vec::new();
+        let mut suffixes = HashSet::new();
+        let mut full = HashSet::new();
         for rr_domain in domains.iter_mut() {
             let filter = std::mem::take(&mut rr_domain.value);
             match rr_domain.type_.unwrap() {
                 config::router::rule::domain::Type::PLAIN => {
-                    cond_or.add(Box::new(DomainKeywordMatcher::new(filter)));
+                    keywords.push(filter.to_ascii_lowercase());
                 }
                 config::router::rule::domain::Type::DOMAIN => {
-                    cond_or.add(Box::new(DomainSuffixMatcher::new(filter)));
+                    suffixes.insert(filter.to_ascii_lowercase());
                 }
                 config::router::rule::domain::Type::FULL => {
-                    cond_or.add(Box::new(DomainFullMatcher::new(filter)));
+                    full.insert(filter.to_ascii_lowercase());
                 }
             }
         }
         DomainMatcher {
-            condition: Box::new(cond_or),
+            keywords,
+            suffixes,
+            full,
         }
+    }
+
+    fn matches_domain(&self, domain: &str) -> bool {
+        let domain = if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(domain.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(domain)
+        };
+        let domain = domain.as_ref();
+
+        if self.full.contains(domain) {
+            return true;
+        }
+
+        let mut suffix = domain;
+        loop {
+            if self.suffixes.contains(suffix) {
+                return true;
+            }
+            let Some(separator) = suffix.find('.') else {
+                break;
+            };
+            suffix = &suffix[separator + 1..];
+        }
+
+        self.keywords.iter().any(|keyword| domain.contains(keyword))
     }
 }
 
 impl Condition for DomainMatcher {
     fn apply(&self, sess: &Session) -> bool {
-        self.condition.apply(sess)
+        let destination = sess
+            .destination_for_routing()
+            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(&sess.destination));
+        let Some(domain) = destination.domain() else {
+            return false;
+        };
+        let matched = self.matches_domain(domain);
+        if matched {
+            debug!("[{}] matches domain set", domain);
+        }
+        matched
     }
 }
 
@@ -610,15 +589,14 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn test_is_sub_domain() {
-        let d1 = "video.google.com".to_string();
-        let d2 = "google.com".to_string();
-        assert!(is_sub_domain(&d1, &d2));
-
-        let d1 = "video.google.com".to_string();
-        let d2 = "gle.com".to_string();
-        assert!(!is_sub_domain(&d1, &d2));
+    fn domain_rule(
+        value: &str,
+        rule_type: config::router::rule::domain::Type,
+    ) -> config::router::rule::Domain {
+        let mut rule = config::router::rule::Domain::new();
+        rule.value = value.to_owned();
+        rule.type_ = protobuf::EnumOrUnknown::new(rule_type);
+        rule
     }
 
     #[test]
@@ -659,41 +637,37 @@ mod tests {
 
     #[test]
     fn test_domain_matchers() {
-        let sess = Session {
-            destination: SocksAddr::Domain("www.google.com".to_string(), 80),
-            ..Default::default()
-        };
+        let mut rules = vec![
+            domain_rule("keyword", config::router::rule::domain::Type::PLAIN),
+            domain_rule("google.com", config::router::rule::domain::Type::DOMAIN),
+            domain_rule(
+                "exact.example.net",
+                config::router::rule::domain::Type::FULL,
+            ),
+        ];
+        let matcher = DomainMatcher::new(&mut rules);
 
-        // Keyword matcher
-        let m = DomainKeywordMatcher::new("google".to_string());
-        assert!(m.apply(&sess));
-        let m = DomainKeywordMatcher::new("baidu".to_string());
-        assert!(!m.apply(&sess));
-
-        // Suffix matcher
-        let m = DomainSuffixMatcher::new("google.com".to_string());
-        assert!(m.apply(&sess));
-        let m = DomainSuffixMatcher::new("com".to_string());
-        assert!(m.apply(&sess));
-        let m = DomainSuffixMatcher::new("www.google.com".to_string());
-        assert!(m.apply(&sess));
-        let m = DomainSuffixMatcher::new("gle.com".to_string());
-        assert!(!m.apply(&sess));
-
-        // Full matcher
-        let m = DomainFullMatcher::new("www.google.com".to_string());
-        assert!(m.apply(&sess));
-        let m = DomainFullMatcher::new("google.com".to_string());
-        assert!(!m.apply(&sess));
+        assert!(matcher.matches_domain("google.com"));
+        assert!(matcher.matches_domain("www.google.com"));
+        assert!(matcher.matches_domain("WWW.GOOGLE.COM"));
+        assert!(!matcher.matches_domain("notgoogle.com"));
+        assert!(!matcher.matches_domain("google.com.example"));
+        assert!(matcher.matches_domain("exact.example.net"));
+        assert!(!matcher.matches_domain("www.exact.example.net"));
+        assert!(matcher.matches_domain("contains-keyword.example"));
+        assert!(!matcher.matches_domain("ordinary.example"));
     }
 
     #[test]
     fn test_ip_cidr_matcher() {
-        use std::net::IpAddr;
-
         let mut sess = Session::default();
 
-        let mut ips = vec!["192.168.1.0/24".to_string(), "10.0.0.1/32".to_string()];
+        let mut ips = vec![
+            "192.168.1.0/24".to_string(),
+            "192.168.1.128/25".to_string(),
+            "10.0.0.1/32".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
         let m = IpCidrMatcher::new(&mut ips);
 
         sess.destination = SocksAddr::from(("192.168.1.100".parse::<IpAddr>().unwrap(), 80));
@@ -706,6 +680,12 @@ mod tests {
         assert!(m.apply(&sess));
 
         sess.destination = SocksAddr::from(("10.0.0.2".parse::<IpAddr>().unwrap(), 80));
+        assert!(!m.apply(&sess));
+
+        sess.destination = SocksAddr::from(("2001:db8::ffff".parse::<IpAddr>().unwrap(), 80));
+        assert!(m.apply(&sess));
+
+        sess.destination = SocksAddr::from(("2001:db9::1".parse::<IpAddr>().unwrap(), 80));
         assert!(!m.apply(&sess));
     }
 }
