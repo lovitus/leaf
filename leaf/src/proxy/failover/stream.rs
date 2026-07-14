@@ -158,6 +158,20 @@ impl Handler {
         actor_idx: usize,
         sess: &Session,
     ) -> Result<AnyStream, AttemptError> {
+        self.attempt_actor_until(
+            actor_idx,
+            sess,
+            Instant::now() + Duration::from_secs(self.fail_timeout as u64),
+        )
+        .await
+    }
+
+    async fn attempt_actor_until(
+        &self,
+        actor_idx: usize,
+        sess: &Session,
+        deadline: Instant,
+    ) -> Result<AnyStream, AttemptError> {
         let actor = self
             .actors
             .get(actor_idx)
@@ -167,7 +181,6 @@ impl Handler {
             handler.connect_addr(),
             OutboundConnect::Proxy(Network::Tcp, _, _)
         );
-        let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
         let transport = timeout_at(
             deadline,
             connect_stream_outbound(sess, self.dns_client.clone(), actor),
@@ -205,8 +218,12 @@ impl Handler {
     ) -> io::Result<AnyStream> {
         let mut all_actor_unavailable = failed_error.actor_unavailable;
         let mut last_error = Some(failed_error.error);
+        let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
         for actor in stable.comparison_order(failed) {
-            match self.attempt_actor(actor, sess).await {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.attempt_actor_until(actor, sess, deadline).await {
                 Ok(stream) => {
                     stable
                         .record_differential_success(failed, actor, Instant::now())
@@ -277,8 +294,12 @@ impl Handler {
                 }
                 let selected = stable.selected().await;
                 let mut last_error = None;
+                let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
                 for actor in stable.outage_probe_order(selected) {
-                    match self.attempt_actor(actor, sess).await {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    match self.attempt_actor_until(actor, sess, deadline).await {
                         Ok(stream) => {
                             stable
                                 .record_outage_probe_success(actor, Instant::now())

@@ -141,20 +141,46 @@ impl Handler {
         actor_idx: usize,
         sess: &Session,
     ) -> Result<AnyOutboundDatagram, AttemptError> {
+        self.attempt_actor_until(
+            actor_idx,
+            sess,
+            Instant::now() + Duration::from_secs(self.fail_timeout as u64),
+        )
+        .await
+    }
+
+    async fn attempt_actor_until(
+        &self,
+        actor_idx: usize,
+        sess: &Session,
+        deadline: Instant,
+    ) -> Result<AnyOutboundDatagram, AttemptError> {
         let actor = self
             .actors
             .get(actor_idx)
             .ok_or_else(|| AttemptError::actor(io::Error::other("invalid actor index")))?;
         let handler = actor.datagram().map_err(AttemptError::actor)?;
         let proxy_actor = matches!(handler.connect_addr(), OutboundConnect::Proxy(_, _, _));
-        let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
         let transport = timeout_at(
             deadline,
             connect_datagram_outbound(sess, self.dns_client.clone(), actor),
         )
         .await
-        .map_err(|error| AttemptError::business(io::Error::new(io::ErrorKind::TimedOut, error)))?
-        .map_err(AttemptError::business)?;
+        .map_err(|error| {
+            let error = io::Error::new(io::ErrorKind::TimedOut, error);
+            if proxy_actor {
+                AttemptError::actor(error)
+            } else {
+                AttemptError::business(error)
+            }
+        })?
+        .map_err(|error| {
+            if proxy_actor {
+                AttemptError::actor(error)
+            } else {
+                AttemptError::business(error)
+            }
+        })?;
         timeout_at(deadline, handler.handle(sess, transport))
             .await
             .map_err(|error| {
@@ -183,8 +209,12 @@ impl Handler {
     ) -> io::Result<AnyOutboundDatagram> {
         let mut all_actor_unavailable = failed_error.actor_unavailable;
         let mut last_error = Some(failed_error.error);
+        let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
         for actor in stable.comparison_order(failed) {
-            match self.attempt_actor(actor, sess).await {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match self.attempt_actor_until(actor, sess, deadline).await {
                 Ok(datagram) => {
                     stable
                         .record_differential_success(failed, actor, Instant::now())
@@ -254,8 +284,12 @@ impl Handler {
                 }
                 let selected = stable.selected().await;
                 let mut last_error = None;
+                let deadline = Instant::now() + Duration::from_secs(self.fail_timeout as u64);
                 for actor in stable.outage_probe_order(selected) {
-                    match self.attempt_actor(actor, sess).await {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    match self.attempt_actor_until(actor, sess, deadline).await {
                         Ok(datagram) => {
                             stable
                                 .record_outage_probe_success(actor, Instant::now())
