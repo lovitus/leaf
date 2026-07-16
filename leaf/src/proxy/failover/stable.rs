@@ -135,7 +135,15 @@ impl StableFailover {
                             provisional,
                         };
                     }
-                    return RequestDecision::Reject;
+                    // Mihomo's fallback keeps new sessions on a known-working backup while
+                    // the preferred actor is unhealthy. Keep `selected` pinned until the
+                    // spaced comparison threshold is met, but do not reject traffic after
+                    // a provisional actor has already completed a real request.
+                    return RequestDecision::Active {
+                        actor: provisional,
+                        canonical: state.selected,
+                        recovery_probe: None,
+                    };
                 }
                 let recovery_probe = (state.selected > 0
                     && state.recovery.last_at.is_none_or(|last| {
@@ -366,13 +374,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provisional_actor_does_not_replace_the_pinned_actor_early() {
+    async fn provisional_actor_serves_requests_without_replacing_the_pinned_actor_early() {
         let state = stable(2);
         let start = Instant::now();
         state.record_differential_success(0, 1, start).await;
         assert_eq!(
             state.decide(start + Duration::from_secs(1)).await,
-            RequestDecision::Reject
+            RequestDecision::Active {
+                actor: 1,
+                canonical: 0,
+                recovery_probe: None,
+            }
         );
         assert_eq!(
             state.decide(start + Duration::from_secs(15)).await,
