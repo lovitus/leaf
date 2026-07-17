@@ -555,6 +555,12 @@ pub struct TunInboundSettings {
     pub wintun: ::std::option::Option<::std::string::String>,
     // @@protoc_insertion_point(field:TunInboundSettings.dns_servers)
     pub dns_servers: ::std::vec::Vec<::std::string::String>,
+    // @@protoc_insertion_point(field:TunInboundSettings.fake_dns_ipv6)
+    pub fake_dns_ipv6: bool,
+    // @@protoc_insertion_point(field:TunInboundSettings.fake_dns_ipv6_range)
+    pub fake_dns_ipv6_range: ::std::string::String,
+    // @@protoc_insertion_point(field:TunInboundSettings.fake_dns_range)
+    pub fake_dns_range: ::std::string::String,
     // special fields
     // @@protoc_insertion_point(special_field:TunInboundSettings.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -618,6 +624,15 @@ impl ::protobuf::Message for TunInboundSettings {
                 98 => {
                     self.dns_servers.push(is.read_string()?);
                 },
+                104 => {
+                    self.fake_dns_ipv6 = is.read_bool()?;
+                },
+                114 => {
+                    self.fake_dns_ipv6_range = is.read_string()?;
+                },
+                122 => {
+                    self.fake_dns_range = is.read_string()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -666,6 +681,15 @@ impl ::protobuf::Message for TunInboundSettings {
         for value in &self.dns_servers {
             my_size += ::protobuf::rt::string_size(12, &value);
         };
+        if self.fake_dns_ipv6 != false {
+            my_size += 1 + 1;
+        }
+        if !self.fake_dns_ipv6_range.is_empty() {
+            my_size += ::protobuf::rt::string_size(14, &self.fake_dns_ipv6_range);
+        }
+        if !self.fake_dns_range.is_empty() {
+            my_size += ::protobuf::rt::string_size(15, &self.fake_dns_range);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -708,6 +732,15 @@ impl ::protobuf::Message for TunInboundSettings {
         for v in &self.dns_servers {
             os.write_string(12, &v)?;
         };
+        if self.fake_dns_ipv6 != false {
+            os.write_bool(13, self.fake_dns_ipv6)?;
+        }
+        if !self.fake_dns_ipv6_range.is_empty() {
+            os.write_string(14, &self.fake_dns_ipv6_range)?;
+        }
+        if !self.fake_dns_range.is_empty() {
+            os.write_string(15, &self.fake_dns_range)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -737,6 +770,9 @@ impl ::protobuf::Message for TunInboundSettings {
         self.tun2socks.clear();
         self.wintun = ::std::option::Option::None;
         self.dns_servers.clear();
+        self.fake_dns_ipv6 = false;
+        self.fake_dns_ipv6_range.clear();
+        self.fake_dns_range.clear();
         self.special_fields.clear();
     }
 
@@ -754,6 +790,9 @@ impl ::protobuf::Message for TunInboundSettings {
             tun2socks: ::std::string::String::new(),
             wintun: ::std::option::Option::None,
             dns_servers: ::std::vec::Vec::new(),
+            fake_dns_ipv6: false,
+            fake_dns_ipv6_range: ::std::string::String::new(),
+            fake_dns_range: ::std::string::String::new(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance

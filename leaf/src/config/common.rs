@@ -129,6 +129,12 @@ pub struct TunInboundSettings {
     pub fake_dns_exclude: Option<Vec<String>>,
     #[serde(rename = "fakeDnsInclude", alias = "fake_dns_include")]
     pub fake_dns_include: Option<Vec<String>>,
+    #[serde(rename = "fakeDnsRange", alias = "fake_dns_range")]
+    pub fake_dns_range: Option<String>,
+    #[serde(rename = "fakeDnsIpv6", alias = "fake_dns_ipv6")]
+    pub fake_dns_ipv6: Option<bool>,
+    #[serde(rename = "fakeDnsIpv6Range", alias = "fake_dns_ipv6_range")]
+    pub fake_dns_ipv6_range: Option<String>,
     pub tun2socks: Option<String>,
     pub wintun: Option<String>,
     #[serde(rename = "dnsServers", alias = "dns_servers")]
@@ -630,6 +636,11 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         if !fake_dns_include.is_empty() {
                             settings.fake_dns_include = fake_dns_include;
                         }
+                        settings.fake_dns_ipv6 = ext_settings.fake_dns_ipv6.unwrap_or(false);
+                        settings.fake_dns_range =
+                            ext_settings.fake_dns_range.clone().unwrap_or_default();
+                        settings.fake_dns_ipv6_range =
+                            ext_settings.fake_dns_ipv6_range.clone().unwrap_or_default();
 
                         let fd = ext_settings.fd.unwrap_or(-1);
                         if fd >= 0 {

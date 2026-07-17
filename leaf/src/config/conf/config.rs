@@ -1064,6 +1064,9 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                 tun2socks: ext_general.tun2socks_backend.clone(),
                 wintun: ext_general.wintun.clone(),
                 dns_servers: ext_general.tun_dns_server.clone(),
+                fake_dns_range: None,
+                fake_dns_ipv6: None,
+                fake_dns_ipv6_range: None,
             };
 
             if let Some(fd) = ext_general.tun_fd {

@@ -50,6 +50,9 @@ message TunInboundSettings {
 	string tun2socks = 10;
 	optional string wintun = 11;
 	repeated string dns_servers = 12;
+	bool fake_dns_ipv6 = 13;
+	string fake_dns_ipv6_range = 14;
+	string fake_dns_range = 15;
 }
 
 message CatInboundSettings {

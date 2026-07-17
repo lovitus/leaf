@@ -132,7 +132,10 @@ async fn handle_inbound_datagram_lwip(
                 SocksAddr::Ip(a) => a,
                 SocksAddr::Domain(domain, port) => {
                     if let Some(fakedns) = &fakedns_cloned {
-                        if let Some(ip) = fakedns.query_fake_ip(&domain).await {
+                        if let Some(ip) = fakedns
+                            .query_fake_ip_for_family(&domain, pkt.dst_addr.must_ip().is_ipv6())
+                            .await
+                        {
                             SocketAddr::new(ip, port)
                         } else {
                             warn!(
@@ -244,7 +247,10 @@ async fn handle_inbound_datagram_smoltcp(
                 SocksAddr::Ip(a) => a,
                 SocksAddr::Domain(domain, port) => {
                     if let Some(fakedns) = &fakedns_cloned {
-                        if let Some(ip) = fakedns.query_fake_ip(&domain).await {
+                        if let Some(ip) = fakedns
+                            .query_fake_ip_for_family(&domain, pkt.dst_addr.must_ip().is_ipv6())
+                            .await
+                        {
                             SocketAddr::new(ip, port)
                         } else {
                             warn!(
@@ -567,21 +573,38 @@ pub fn new(
     // FIXME it's a bad design to have 2 lists in config while we need only one
     let fake_dns_exclude = settings.fake_dns_exclude;
     let fake_dns_include = settings.fake_dns_include;
+    let fake_dns_ipv6 = settings.fake_dns_ipv6;
+    let fake_dns_range = if settings.fake_dns_range.is_empty() {
+        crate::app::fake_dns::DEFAULT_FAKE_DNS_IPV4_RANGE.to_owned()
+    } else {
+        settings.fake_dns_range
+    };
+    let fake_dns_ipv6_range = if settings.fake_dns_ipv6_range.is_empty() {
+        crate::app::fake_dns::DEFAULT_FAKE_DNS_IPV6_RANGE.to_owned()
+    } else {
+        settings.fake_dns_ipv6_range
+    };
     if !fake_dns_exclude.is_empty() && !fake_dns_include.is_empty() {
         return Err(anyhow!(
             "fake DNS run in either include mode or exclude mode"
         ));
     }
     let fakedns = if !fake_dns_include.is_empty() {
-        Some(Arc::new(FakeDns::new(
+        Some(Arc::new(FakeDns::new_with_ranges(
             FakeDnsMode::Include,
             fake_dns_include,
-        )))
+            &fake_dns_range,
+            fake_dns_ipv6,
+            &fake_dns_ipv6_range,
+        )?))
     } else if !fake_dns_exclude.is_empty() {
-        Some(Arc::new(FakeDns::new(
+        Some(Arc::new(FakeDns::new_with_ranges(
             FakeDnsMode::Exclude,
             fake_dns_exclude,
-        )))
+            &fake_dns_range,
+            fake_dns_ipv6,
+            &fake_dns_ipv6_range,
+        )?))
     } else {
         None
     };
