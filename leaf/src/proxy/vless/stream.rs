@@ -7,13 +7,9 @@ pub fn build_vless_tcp_header(
     let mut vless_header = vec![];
     vless_header.push(0x00); // Version
     vless_header.extend_from_slice(uuid_bytes);
-
-    // TCP - Use Vision Flow
-    let flow_str = b"xtls-rprx-vision";
-    vless_header.push(18); // Extensions length
-    vless_header.push(0x0a); // Protobuf Field 1, Type Length-Delimited
-    vless_header.push(16); // String length
-    vless_header.extend_from_slice(flow_str);
+    // Standard VLESS without an explicitly configured flow has no addons.
+    // Mihomo transport/vless/conn.go::sendRequest follows the same wire format.
+    vless_header.push(0x00); // Addons length
     vless_header.push(0x01); // Command: TCP
 
     vless_header.push((dst_port >> 8) as u8);
@@ -38,178 +34,69 @@ pub fn build_vless_tcp_header(
     vless_header
 }
 
-pub struct VisionParser {
-    uuid_bytes: [u8; 16],
-    v_remaining_cmd: i32,
-    v_remaining_content: i32,
-    v_remaining_padding: i32,
-    v_current_cmd: u8,
-    v_buffer: Vec<u8>,
-    vless_response_header_parsed: bool,
-    pub v_direct_copy_rx: bool,
-    pub v_vision_done: bool,
+pub struct VlessResponseParser {
+    buffer: Vec<u8>,
+    header_parsed: bool,
 }
 
-impl VisionParser {
-    pub fn new(uuid_bytes: [u8; 16]) -> Self {
+impl VlessResponseParser {
+    pub fn new() -> Self {
         Self {
-            uuid_bytes,
-            v_remaining_cmd: -1,
-            v_remaining_content: -1,
-            v_remaining_padding: -1,
-            v_current_cmd: 0,
-            v_buffer: Vec::new(),
-            vless_response_header_parsed: false,
-            v_direct_copy_rx: false,
-            v_vision_done: false,
+            buffer: Vec::new(),
+            header_parsed: false,
         }
     }
 
-    pub fn parse(&mut self, data: &[u8]) -> Vec<u8> {
-        self.v_buffer.extend_from_slice(data);
-        let mut to_client = Vec::new();
-        let mut offset = 0;
-
-        if !self.vless_response_header_parsed {
-            if self.v_buffer.len() >= 2 {
-                self.vless_response_header_parsed = true;
-                offset += 2; // Skip 0x00 0x00 VLESS response header
-            } else {
-                return to_client; // Wait for more data
-            }
+    pub fn parse(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.header_parsed {
+            return Ok(data.to_vec());
         }
 
-        while offset < self.v_buffer.len() {
-            if self.v_direct_copy_rx {
-                to_client.extend_from_slice(&self.v_buffer[offset..]);
-                offset = self.v_buffer.len();
-                break;
-            }
-
-            if self.v_remaining_cmd == -1
-                && self.v_remaining_content == -1
-                && self.v_remaining_padding == -1
-            {
-                if self.v_buffer.len() - offset >= 21
-                    && &self.v_buffer[offset..offset + 16] == self.uuid_bytes.as_slice()
-                {
-                    offset += 16;
-                    self.v_remaining_cmd = 5;
-                } else if self.v_buffer.len() - offset < 21 {
-                    // Wait for more data to check UUID
-                    break;
-                } else {
-                    // UUID not found and buffer is large enough: Vision parsing is done.
-                    self.v_vision_done = true;
-                    to_client.extend_from_slice(&self.v_buffer[offset..]);
-                    offset = self.v_buffer.len();
-                    break;
-                }
-            }
-
-            while offset < self.v_buffer.len() && self.v_remaining_cmd > 0 {
-                let data = self.v_buffer[offset];
-                offset += 1;
-                match self.v_remaining_cmd {
-                    5 => self.v_current_cmd = data,
-                    4 => self.v_remaining_content = (data as i32) << 8,
-                    3 => self.v_remaining_content |= data as i32,
-                    2 => self.v_remaining_padding = (data as i32) << 8,
-                    1 => self.v_remaining_padding |= data as i32,
-                    _ => {}
-                }
-                self.v_remaining_cmd -= 1;
-            }
-
-            if self.v_remaining_cmd <= 0 && self.v_remaining_content > 0 {
-                let available = (self.v_buffer.len() - offset) as i32;
-                let consume = if available < self.v_remaining_content {
-                    available
-                } else {
-                    self.v_remaining_content
-                };
-                if consume > 0 {
-                    let consume_usize = consume as usize;
-                    to_client.extend_from_slice(&self.v_buffer[offset..offset + consume_usize]);
-                    offset += consume_usize;
-                    self.v_remaining_content -= consume;
-                }
-            } else if self.v_remaining_cmd <= 0 && self.v_remaining_padding > 0 {
-                let available = (self.v_buffer.len() - offset) as i32;
-                let consume = if available < self.v_remaining_padding {
-                    available
-                } else {
-                    self.v_remaining_padding
-                };
-                if consume > 0 {
-                    offset += consume as usize;
-                    self.v_remaining_padding -= consume;
-                }
-            }
-
-            if self.v_remaining_cmd <= 0
-                && self.v_remaining_content <= 0
-                && self.v_remaining_padding <= 0
-            {
-                if self.v_current_cmd == 0 {
-                    // CommandPaddingContinue
-                    self.v_remaining_cmd = 5;
-                } else {
-                    // cmd=1 (PaddingEnd) or cmd=2 (PaddingDirect)
-                    self.v_remaining_cmd = -1;
-                    self.v_remaining_content = -1;
-                    self.v_remaining_padding = -1;
-                    if self.v_current_cmd == 2 {
-                        self.v_direct_copy_rx = true;
-                    } else {
-                        self.v_vision_done = true;
-                    }
-                    // Drain remaining bytes to client
-                    if offset < self.v_buffer.len() {
-                        to_client.extend_from_slice(&self.v_buffer[offset..]);
-                        offset = self.v_buffer.len();
-                    }
-                    break;
-                }
-            }
+        self.buffer.extend_from_slice(data);
+        if self.buffer.len() < 2 {
+            return Ok(Vec::new());
         }
 
-        if offset < self.v_buffer.len() {
-            // Drain consumed bytes
-            let remaining = self.v_buffer.len() - offset;
-            let mut new_vec = Vec::with_capacity(remaining);
-            new_vec.extend_from_slice(&self.v_buffer[offset..]);
-            self.v_buffer = new_vec;
-        } else {
-            self.v_buffer.clear();
+        if self.buffer[0] != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected VLESS response version",
+            ));
         }
 
-        to_client
+        let header_len = 2 + self.buffer[1] as usize;
+        if self.buffer.len() < header_len {
+            return Ok(Vec::new());
+        }
+
+        self.header_parsed = true;
+        let mut buffered = std::mem::take(&mut self.buffer);
+        Ok(buffered.split_off(header_len))
+    }
+
+    pub fn header_parsed(&self) -> bool {
+        self.header_parsed
     }
 }
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub struct VlessStream<S> {
     stream: S,
-    vision_parser: VisionParser,
+    response_parser: VlessResponseParser,
     plaintext_buffer: Vec<u8>,
     is_direct_copy: bool,
-    shared_read_raw: Option<Arc<AtomicBool>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessStream<S> {
-    pub fn new(stream: S, uuid_bytes: [u8; 16], shared_read_raw: Option<Arc<AtomicBool>>) -> Self {
+    pub fn new(stream: S) -> Self {
         Self {
             stream,
-            vision_parser: VisionParser::new(uuid_bytes),
+            response_parser: VlessResponseParser::new(),
             plaintext_buffer: Vec::new(),
             is_direct_copy: false,
-            shared_read_raw,
         }
     }
 
@@ -238,6 +125,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
+            if this.is_direct_copy {
+                return Pin::new(&mut this.stream).poll_read(cx, buf);
+            }
+
             let mut temp_buf = [0u8; 8192];
             let mut read_buf = ReadBuf::new(&mut temp_buf);
             match Pin::new(&mut this.stream).poll_read(cx, &mut read_buf) {
@@ -247,13 +138,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessStream<S> {
                         return Poll::Ready(Ok(()));
                     }
 
-                    let decrypted = this.vision_parser.parse(&temp_buf[..bytes_read]);
+                    let decrypted = match this.response_parser.parse(&temp_buf[..bytes_read]) {
+                        Ok(decrypted) => decrypted,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    };
 
-                    if this.vision_parser.v_direct_copy_rx && !this.is_direct_copy {
+                    if this.response_parser.header_parsed() {
                         this.is_direct_copy = true;
-                        if let Some(shared) = &this.shared_read_raw {
-                            shared.store(true, Ordering::Relaxed);
-                        }
                     }
 
                     if decrypted.is_empty() {
