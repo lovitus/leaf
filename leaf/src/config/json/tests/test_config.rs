@@ -393,3 +393,30 @@ fn test_shadowsocks_inbound_default_method_mapping() {
     assert_eq!(inbound.method, "chacha20-ietf-poly1305");
     assert_eq!(inbound.password, "password");
 }
+
+#[test]
+fn test_shadowsocks_outbound_uot_v2_mapping() {
+    let json_str = r#"
+    {
+        "outbounds": [
+            {
+                "tag": "ss_uot",
+                "protocol": "shadowsocks",
+                "settings": {
+                    "address": "127.0.0.1",
+                    "port": 8388,
+                    "method": "aes-256-gcm",
+                    "password": "password",
+                    "uotV2": true
+                }
+            }
+        ]
+    }
+    "#;
+
+    let config = crate::config::json::from_string(json_str).unwrap();
+    let outbound =
+        crate::config::ShadowsocksOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+            .unwrap();
+    assert!(outbound.uot_v2);
+}

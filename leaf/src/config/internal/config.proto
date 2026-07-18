@@ -142,6 +142,7 @@ message ShadowsocksOutboundSettings {
 	string method = 3; // TODO use enum
 	string password = 4;
 	optional string prefix = 5;
+	bool uot_v2 = 6;
 }
 
 message ObfsOutboundSettings {

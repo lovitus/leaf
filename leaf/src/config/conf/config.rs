@@ -1183,6 +1183,7 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                         method: ext_proxy.encrypt_method.clone(),
                         password: ext_proxy.password.clone(),
                         prefix: ext_proxy.prefix.clone(),
+                        uot_v2: false,
                     };
 
                     if let Some(obfs) = &ext_proxy.obfs_type {

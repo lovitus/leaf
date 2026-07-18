@@ -5,23 +5,41 @@ use bytes::{BufMut, BytesMut};
 
 use crate::{proxy::*, session::*};
 
-use super::shadow::{self, ShadowedDatagram};
+use super::{
+    shadow::{self, ShadowedDatagram},
+    stream,
+    uot::{self, MAGIC_ADDRESS},
+};
 
 pub struct Handler {
     pub address: String,
     pub port: u16,
     pub cipher: String,
     pub password: String,
+    pub prefix: Option<String>,
+    pub uot_v2: bool,
 }
 
 #[async_trait]
 impl OutboundDatagramHandler for Handler {
     fn connect_addr(&self) -> OutboundConnect {
-        OutboundConnect::Proxy(Network::Udp, self.address.clone(), self.port)
+        OutboundConnect::Proxy(
+            if self.uot_v2 {
+                Network::Tcp
+            } else {
+                Network::Udp
+            },
+            self.address.clone(),
+            self.port,
+        )
     }
 
     fn transport_type(&self) -> DatagramTransportType {
-        DatagramTransportType::Unreliable
+        if self.uot_v2 {
+            DatagramTransportType::Reliable
+        } else {
+            DatagramTransportType::Unreliable
+        }
     }
 
     async fn handle<'a>(
@@ -30,6 +48,30 @@ impl OutboundDatagramHandler for Handler {
         transport: Option<AnyOutboundTransport>,
     ) -> io::Result<AnyOutboundDatagram> {
         tracing::trace!("handling outbound datagram");
+        if self.uot_v2 {
+            let stream = match transport {
+                Some(OutboundTransport::Stream(stream)) => stream,
+                _ => return Err(io::Error::other("invalid ss uot-v2 input")),
+            };
+            let stream_handler = stream::Handler::new(
+                self.address.clone(),
+                self.port,
+                self.cipher.clone(),
+                self.password.clone(),
+                self.prefix.clone(),
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            let mut uot_session = sess.clone();
+            uot_session.destination = SocksAddr::Domain(MAGIC_ADDRESS.to_owned(), 0);
+            let stream = stream_handler
+                .handle(&uot_session, None, Some(stream))
+                .await?;
+            return Ok(Box::new(uot::Datagram::new(
+                stream,
+                sess.destination.clone(),
+            )));
+        }
+
         let server_addr = SocksAddr::try_from((&self.address, self.port))?;
 
         let socket = if let Some(OutboundTransport::Datagram(socket)) = transport {

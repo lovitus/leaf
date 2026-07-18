@@ -162,6 +162,8 @@ pub struct ShadowsocksOutboundSettings {
     pub method: Option<String>,
     pub password: Option<String>,
     pub prefix: Option<String>,
+    #[serde(default, rename = "uotV2", alias = "uot_v2")]
+    pub uot_v2: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1067,6 +1069,7 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         if let Some(ext_prefix) = &ext_settings.prefix {
                             settings.prefix = Some(ext_prefix.clone());
                         }
+                        settings.uot_v2 = ext_settings.uot_v2;
                         let settings = settings.write_to_bytes().unwrap();
                         outbound.settings = settings;
                     }

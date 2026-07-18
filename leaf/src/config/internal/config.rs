@@ -2435,6 +2435,8 @@ pub struct ShadowsocksOutboundSettings {
     pub password: ::std::string::String,
     // @@protoc_insertion_point(field:ShadowsocksOutboundSettings.prefix)
     pub prefix: ::std::option::Option<::std::string::String>,
+    // @@protoc_insertion_point(field:ShadowsocksOutboundSettings.uot_v2)
+    pub uot_v2: bool,
     // special fields
     // @@protoc_insertion_point(special_field:ShadowsocksOutboundSettings.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -2477,6 +2479,9 @@ impl ::protobuf::Message for ShadowsocksOutboundSettings {
                 42 => {
                     self.prefix = ::std::option::Option::Some(is.read_string()?);
                 },
+                48 => {
+                    self.uot_v2 = is.read_bool()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -2504,6 +2509,9 @@ impl ::protobuf::Message for ShadowsocksOutboundSettings {
         if let Some(v) = self.prefix.as_ref() {
             my_size += ::protobuf::rt::string_size(5, &v);
         }
+        if self.uot_v2 != false {
+            my_size += 1 + 1;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -2524,6 +2532,9 @@ impl ::protobuf::Message for ShadowsocksOutboundSettings {
         }
         if let Some(v) = self.prefix.as_ref() {
             os.write_string(5, v)?;
+        }
+        if self.uot_v2 != false {
+            os.write_bool(6, self.uot_v2)?;
         }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2547,6 +2558,7 @@ impl ::protobuf::Message for ShadowsocksOutboundSettings {
         self.method.clear();
         self.password.clear();
         self.prefix = ::std::option::Option::None;
+        self.uot_v2 = false;
         self.special_fields.clear();
     }
 
@@ -2557,6 +2569,7 @@ impl ::protobuf::Message for ShadowsocksOutboundSettings {
             method: ::std::string::String::new(),
             password: ::std::string::String::new(),
             prefix: ::std::option::Option::None,
+            uot_v2: false,
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance

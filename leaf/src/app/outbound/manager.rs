@@ -191,6 +191,8 @@ impl OutboundManager {
                         port: settings.port as u16,
                         cipher: settings.method,
                         password: settings.password,
+                        prefix: settings.prefix,
+                        uot_v2: settings.uot_v2,
                     });
                     HandlerBuilder::default()
                         .tag(tag.clone())
