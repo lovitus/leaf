@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use futures::{sink::SinkExt, stream::StreamExt};
+use futures::{sink::SinkExt, stream::StreamExt, FutureExt};
 use protobuf::Message;
 use tokio::sync::mpsc::channel as tokio_channel;
 use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
@@ -520,10 +520,131 @@ fn new_smoltcp(
     }))
 }
 
+#[cfg(feature = "netstack-smoltcp")]
+fn new_smoltcp_external(
+    inbound: Inbound,
+    dispatcher: Arc<Dispatcher>,
+    nat_manager: Arc<NatManager>,
+    fakedns: Option<Arc<FakeDns>>,
+    endpoint: crate::ExternalPacketEndpoint,
+) -> Result<Runner> {
+    let (stack, runner, udp_socket, tcp_listener) = smoltcp::StackBuilder::default()
+        .enable_tcp(true)
+        .enable_udp(true)
+        .enable_icmp(true)
+        .stack_buffer_size(*crate::option::NETSTACK_OUTPUT_CHANNEL_SIZE)
+        .udp_buffer_size(*crate::option::NETSTACK_UDP_UPLINK_CHANNEL_SIZE)
+        .tcp_buffer_size(*crate::option::NETSTACK_UDP_UPLINK_CHANNEL_SIZE)
+        .build()
+        .map_err(|e| anyhow!("stack build failed: {}", e))?;
+
+    if let Some(runner) = runner {
+        tokio::spawn(runner);
+    }
+
+    let mut tcp_listener = tcp_listener.ok_or_else(|| anyhow!("no tcp listener"))?;
+    let udp_socket = udp_socket.ok_or_else(|| anyhow!("no udp socket"))?;
+    let (mut endpoint_ingress, endpoint_egress) = endpoint.into_parts();
+
+    Ok(Box::pin(async move {
+        let inbound_tag = inbound.tag.clone();
+        let (mut stack_sink, mut stack_stream) = stack.split();
+        let mut futs: Vec<Runner> = Vec::new();
+
+        // The first packet awaits normally. Additional already-ready packets are
+        // drained without a timer, preserving low-load latency while amortizing
+        // channel or framed-stream overhead under load.
+        futs.push(Box::pin(async move {
+            let mut pending = None;
+            loop {
+                let first = match pending.take() {
+                    Some(packet) => packet,
+                    None => match stack_stream.next().await {
+                        Some(Ok(packet)) => packet,
+                        Some(Err(error)) => {
+                            error!("Net stack error: {}", error);
+                            return;
+                        }
+                        None => return,
+                    },
+                };
+                let mut payload_bytes = first.len();
+                let mut packets = vec![first];
+                while packets.len() < crate::MAX_PACKET_BATCH_PACKETS {
+                    match stack_stream.next().now_or_never() {
+                        Some(Some(Ok(packet)))
+                            if payload_bytes.saturating_add(packet.len())
+                                <= crate::MAX_PACKET_BATCH_BYTES =>
+                        {
+                            payload_bytes += packet.len();
+                            packets.push(packet);
+                        }
+                        Some(Some(Ok(packet))) => {
+                            pending = Some(packet);
+                            break;
+                        }
+                        Some(Some(Err(error))) => {
+                            error!("Net stack error: {}", error);
+                            return;
+                        }
+                        Some(None) | None => break,
+                    }
+                }
+                let batch = match crate::PacketBatch::try_new(packets) {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        error!("Building external packet batch failed: {}", error);
+                        return;
+                    }
+                };
+                if endpoint_egress.send(batch).await.is_err() {
+                    error!("External packet endpoint output closed");
+                    return;
+                }
+            }
+        }));
+
+        futs.push(Box::pin(async move {
+            while let Some(batch) = endpoint_ingress.recv().await {
+                for packet in batch.into_packets() {
+                    if let Err(error) = stack_sink.send(packet).await {
+                        error!("Sending external packet to NetStack failed: {}", error);
+                        return;
+                    }
+                }
+            }
+        }));
+
+        let inbound_tag_cloned = inbound_tag.clone();
+        let fakedns_cloned = fakedns.clone();
+        futs.push(Box::pin(async move {
+            while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
+                tokio::spawn(handle_inbound_stream_smoltcp(
+                    Box::pin(stream),
+                    local_addr,
+                    remote_addr,
+                    inbound_tag_cloned.clone(),
+                    dispatcher.clone(),
+                    fakedns_cloned.clone(),
+                ));
+            }
+        }));
+
+        futs.push(Box::pin(async move {
+            handle_inbound_datagram_smoltcp(udp_socket, inbound_tag, nat_manager, fakedns.clone())
+                .await;
+        }));
+
+        info!("start tun inbound (smoltcp external packet endpoint)");
+        futures::future::select_all(futs).await;
+    }))
+}
+
 pub fn new(
     inbound: Inbound,
     dispatcher: Arc<Dispatcher>,
     nat_manager: Arc<NatManager>,
+    external_packet_endpoint: Option<crate::ExternalPacketEndpoint>,
 ) -> Result<Runner> {
     tracing::debug!("Create TUN inbound");
 
@@ -631,11 +752,30 @@ pub fn new(
         });
     }
 
-    let tun = tun::create_as_async(&cfg).map_err(|e| anyhow!("create tun failed: {}", e))?;
-
     if settings.auto {
         assert!(settings.fd == -1, "tun-auto is not compatible with tun-fd");
     }
+
+    if let Some(endpoint) = external_packet_endpoint {
+        return match settings.tun2socks.as_str() {
+            "smoltcp" => {
+                #[cfg(feature = "netstack-smoltcp")]
+                {
+                    new_smoltcp_external(inbound, dispatcher, nat_manager, fakedns, endpoint)
+                }
+                #[cfg(not(feature = "netstack-smoltcp"))]
+                {
+                    let _ = endpoint;
+                    Err(anyhow!("netstack-smoltcp feature is not enabled"))
+                }
+            }
+            _ => Err(anyhow!(
+                "external packet endpoint requires the smoltcp netstack"
+            )),
+        };
+    }
+
+    let tun = tun::create_as_async(&cfg).map_err(|e| anyhow!("create tun failed: {}", e))?;
 
     match settings.tun2socks.as_str() {
         "smoltcp" => {

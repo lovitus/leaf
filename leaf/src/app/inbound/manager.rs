@@ -59,6 +59,7 @@ impl InboundManager {
         inbounds: &[config::Inbound],
         dispatcher: Arc<Dispatcher>,
         nat_manager: Arc<NatManager>,
+        mut external_packet_endpoint: Option<crate::ExternalPacketEndpoint>,
     ) -> Result<Self> {
         let mut handlers: HashMap<String, AnyInboundHandler> = HashMap::new();
 
@@ -345,6 +346,9 @@ impl InboundManager {
                         inbound: inbound.clone(),
                         dispatcher: dispatcher.clone(),
                         nat_manager: nat_manager.clone(),
+                        external_packet_endpoint: std::sync::Mutex::new(
+                            external_packet_endpoint.take(),
+                        ),
                     };
                     tun_listener.replace(listener);
                     let settings =
@@ -373,6 +377,10 @@ impl InboundManager {
                     }
                 }
             }
+        }
+
+        if external_packet_endpoint.is_some() {
+            return Err(anyhow!("external packet endpoint requires a TUN inbound"));
         }
 
         Ok(InboundManager {
