@@ -136,7 +136,7 @@ inbound-shadowsocks = ["hkdf", "sha-1", "md-5", "tokio-util"]
 inbound-socks = []
 inbound-http = ["http"]
 inbound-hc = []
-inbound-tun = ["tun", "netstack-lwip", "netstack-smoltcp", "pnet_datalink"]
+inbound-tun = ["tun", "netstack-lwip", "netstack-smoltcp", "pnet_datalink", "tun-rs"]
 inbound-ws = ["tungstenite", "tokio-tungstenite", "url", "http"]
 inbound-amux = ["tokio-util"]
 inbound-quic = ["rustls", "rustls-pemfile-old"]
@@ -284,6 +284,9 @@ jni = "0.21"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 pnet_datalink = { version = "0.34", package = "pnet_datalink", optional = true }
 libc = "0.2"
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+tun-rs = { version = "2.8.7", features = ["async"], optional = true }
 
 # Used in mobile logger
 [target.'cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))'.dependencies]

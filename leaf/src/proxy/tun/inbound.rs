@@ -3,7 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use futures::{sink::SinkExt, stream::StreamExt};
+use futures::{sink::SinkExt, stream::StreamExt, FutureExt};
 use protobuf::Message;
 use tokio::sync::mpsc::channel as tokio_channel;
 use tokio::sync::mpsc::{Receiver as TokioReceiver, Sender as TokioSender};
@@ -21,10 +21,23 @@ use crate::{
     Runner,
 };
 
+#[cfg(all(
+    feature = "netstack-smoltcp",
+    target_os = "linux",
+    not(target_env = "ohos")
+))]
+use super::linux_tun_offload::LinuxTunOffload;
 #[cfg(feature = "netstack-lwip")]
 use super::netstack_lwip as lwip;
 #[cfg(feature = "netstack-smoltcp")]
 use super::netstack_smoltcp as smoltcp;
+
+#[cfg(feature = "netstack-smoltcp")]
+enum SmoltcpTun {
+    Generic(tun::AsyncDevice),
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    LinuxOffload(LinuxTunOffload),
+}
 
 #[cfg(feature = "netstack-lwip")]
 async fn handle_inbound_stream_lwip(
@@ -429,7 +442,7 @@ fn new_smoltcp(
     dispatcher: Arc<Dispatcher>,
     nat_manager: Arc<NatManager>,
     fakedns: Option<Arc<FakeDns>>,
-    tun: tun::AsyncDevice,
+    tun: SmoltcpTun,
 ) -> Result<Runner> {
     let (stack, runner, udp_socket, tcp_listener) = smoltcp::StackBuilder::default()
         .enable_tcp(true)
@@ -450,47 +463,122 @@ fn new_smoltcp(
 
     Ok(Box::pin(async move {
         let inbound_tag = inbound.tag.clone();
-        let framed = tun.into_framed();
-        let (mut tun_sink, mut tun_stream) = framed.split();
         let (mut stack_sink, mut stack_stream) = stack.split();
 
         let mut futs: Vec<Runner> = Vec::new();
 
-        // Reads packet from stack and sends to TUN.
-        futs.push(Box::pin(async move {
-            while let Some(pkt) = stack_stream.next().await {
-                match pkt {
-                    Ok(pkt) => {
-                        if let Err(e) = tun_sink.send(pkt).await {
-                            error!("Sending packet to TUN failed: {}", e);
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Net stack erorr: {}", e);
-                        return;
-                    }
-                }
-            }
-        }));
+        match tun {
+            SmoltcpTun::Generic(tun) => {
+                let framed = tun.into_framed();
+                let (mut tun_sink, mut tun_stream) = framed.split();
 
-        // Reads packet from TUN and sends to stack.
-        futs.push(Box::pin(async move {
-            while let Some(pkt) = tun_stream.next().await {
-                match pkt {
-                    Ok(pkt) => {
-                        if let Err(e) = stack_sink.send(pkt).await {
-                            error!("Sending packet to NetStack failed: {}", e);
+                // Reads packet from stack and sends to TUN.
+                futs.push(Box::pin(async move {
+                    while let Some(pkt) = stack_stream.next().await {
+                        match pkt {
+                            Ok(pkt) => {
+                                if let Err(e) = tun_sink.send(pkt).await {
+                                    error!("Sending packet to TUN failed: {}", e);
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                error!("Net stack erorr: {}", e);
+                                return;
+                            }
+                        }
+                    }
+                }));
+
+                // Reads packet from TUN and sends to stack.
+                futs.push(Box::pin(async move {
+                    while let Some(pkt) = tun_stream.next().await {
+                        match pkt {
+                            Ok(pkt) => {
+                                if let Err(e) = stack_sink.send(pkt).await {
+                                    error!("Sending packet to NetStack failed: {}", e);
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                error!("TUN error: {}", e);
+                                return;
+                            }
+                        }
+                    }
+                }));
+            }
+            #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+            SmoltcpTun::LinuxOffload(tun) => {
+                let tun_reader = tun.clone();
+                futs.push(Box::pin(async move {
+                    let mut batch = tun_reader.read_batch();
+                    loop {
+                        let count = match tun_reader.recv_multiple(&mut batch).await {
+                            Ok(count) => count,
+                            Err(e) => {
+                                error!("TUN GSO receive failed: {}", e);
+                                return;
+                            }
+                        };
+                        for index in 0..count {
+                            let size = batch.sizes[index];
+                            if size == 0 || size > batch.packets[index].len() {
+                                error!("TUN GSO receive returned invalid packet size: {}", size);
+                                return;
+                            }
+                            if let Err(e) =
+                                stack_sink.send(batch.packets[index][..size].to_vec()).await
+                            {
+                                error!("Sending packet to NetStack failed: {}", e);
+                                return;
+                            }
+                        }
+                    }
+                }));
+
+                futs.push(Box::pin(async move {
+                    let mut batch = tun.write_batch();
+                    loop {
+                        let Some(first) = stack_stream.next().await else {
+                            return;
+                        };
+                        let first = match first {
+                            Ok(packet) => packet,
+                            Err(e) => {
+                                error!("Net stack erorr: {}", e);
+                                return;
+                            }
+                        };
+                        batch.push(first);
+
+                        let mut stream_closed = false;
+                        while !batch.is_full() {
+                            match stack_stream.next().now_or_never() {
+                                Some(Some(Ok(packet))) => batch.push(packet),
+                                Some(Some(Err(e))) => {
+                                    error!("Net stack erorr: {}", e);
+                                    return;
+                                }
+                                Some(None) => {
+                                    stream_closed = true;
+                                    break;
+                                }
+                                None => break,
+                            }
+                        }
+                        if let Err(e) = tun.send_multiple(&mut batch).await {
+                            error!("Sending packet batch to TUN failed: {}", e);
+                            return;
+                        }
+                        batch.clear();
+                        if stream_closed {
                             return;
                         }
                     }
-                    Err(e) => {
-                        error!("TUN error: {}", e);
-                        return;
-                    }
-                }
+                }));
             }
-        }));
+        }
 
         // Extracts TCP connections from stack and sends them to the dispatcher.
         let inbound_tag_cloned = inbound_tag.clone();
@@ -557,18 +645,38 @@ pub fn new(
 
         cfg.up();
     } else {
-        cfg.tun_name(settings.name)
-            .address(settings.address)
-            .destination(settings.gateway)
+        cfg.tun_name(settings.name.clone())
+            .address(settings.address.clone())
+            .destination(settings.gateway.clone())
             .mtu(settings.mtu as u16);
 
         #[cfg(not(any(target_arch = "mips", target_arch = "mips64")))]
         {
-            cfg.netmask(settings.netmask);
+            cfg.netmask(settings.netmask.clone());
         }
 
         cfg.up();
     }
+
+    #[cfg(all(
+        feature = "netstack-smoltcp",
+        target_os = "linux",
+        not(target_env = "ohos")
+    ))]
+    let linux_offload = if settings.fd < 0 && !settings.auto && settings.tun2socks == "smoltcp" {
+        match LinuxTunOffload::create(&settings) {
+            Ok(tun) => Some(tun),
+            Err(e) => {
+                warn!(
+                    "Linux TUN offload unavailable; falling back to fast-generic device: {}",
+                    e
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // FIXME it's a bad design to have 2 lists in config while we need only one
     let fake_dns_exclude = settings.fake_dns_exclude;
@@ -631,16 +739,38 @@ pub fn new(
         });
     }
 
-    let tun = tun::create_as_async(&cfg).map_err(|e| anyhow!("create tun failed: {}", e))?;
-
     if settings.auto {
         assert!(settings.fd == -1, "tun-auto is not compatible with tun-fd");
     }
 
+    #[cfg(all(
+        feature = "netstack-smoltcp",
+        target_os = "linux",
+        not(target_env = "ohos")
+    ))]
+    if let Some(tun) = linux_offload {
+        info!("start tun inbound with fast-gso Linux device");
+        return new_smoltcp(
+            inbound,
+            dispatcher,
+            nat_manager,
+            fakedns,
+            SmoltcpTun::LinuxOffload(tun),
+        );
+    }
+
+    let tun = tun::create_as_async(&cfg).map_err(|e| anyhow!("create tun failed: {}", e))?;
+
     match settings.tun2socks.as_str() {
         "smoltcp" => {
             #[cfg(feature = "netstack-smoltcp")]
-            return new_smoltcp(inbound, dispatcher, nat_manager, fakedns, tun);
+            return new_smoltcp(
+                inbound,
+                dispatcher,
+                nat_manager,
+                fakedns,
+                SmoltcpTun::Generic(tun),
+            );
             #[cfg(not(feature = "netstack-smoltcp"))]
             return Err(anyhow!("netstack-smoltcp feature is not enabled"));
         }
