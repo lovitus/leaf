@@ -179,7 +179,7 @@ fn load_site_file(file: &str) -> Result<BTreeMap<String, Vec<geosite::Domain>>> 
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use protobuf::CodedOutputStream;
+    use protobuf::Message;
 
     use super::*;
 
@@ -193,6 +193,18 @@ mod tests {
         group
     }
 
+    fn append_site_group(encoded: &mut Vec<u8>, group: geosite::SiteGroup) {
+        let payload = group.write_to_bytes().unwrap();
+        encoded.push(0x0a); // field 1, length-delimited
+        let mut length = payload.len();
+        while length >= 0x80 {
+            encoded.push((length as u8) | 0x80);
+            length >>= 7;
+        }
+        encoded.push(length as u8);
+        encoded.extend_from_slice(&payload);
+    }
+
     #[test]
     fn loads_multiple_site_categories_in_one_pass_and_preserves_regex() {
         let nonce = SystemTime::now()
@@ -202,26 +214,18 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("leaf-geosite-{}-{nonce}.dat", std::process::id()));
         let mut encoded = Vec::new();
-        {
-            let mut output = CodedOutputStream::vec(&mut encoded);
-            output
-                .write_message(
-                    1,
-                    &site_group("ALPHA", geosite::domain::Type::Domain, "alpha.example"),
-                )
-                .unwrap();
-            output
-                .write_message(
-                    1,
-                    &site_group(
-                        "BETA",
-                        geosite::domain::Type::Regex,
-                        r"^api-[0-9]+\.beta\.example$",
-                    ),
-                )
-                .unwrap();
-            output.flush().unwrap();
-        }
+        append_site_group(
+            &mut encoded,
+            site_group("ALPHA", geosite::domain::Type::Domain, "alpha.example"),
+        );
+        append_site_group(
+            &mut encoded,
+            site_group(
+                "BETA",
+                geosite::domain::Type::Regex,
+                r"^api-[0-9]+\.beta\.example$",
+            ),
+        );
         std::fs::write(&path, encoded).unwrap();
 
         let selectors = vec![
@@ -254,22 +258,14 @@ mod tests {
             std::process::id()
         ));
         let mut encoded = Vec::new();
-        {
-            let mut output = CodedOutputStream::vec(&mut encoded);
-            output
-                .write_message(
-                    1,
-                    &site_group("ALPHA", geosite::domain::Type::Domain, "alpha.example"),
-                )
-                .unwrap();
-            output
-                .write_message(
-                    1,
-                    &site_group("BETA", geosite::domain::Type::Plain, "beta-keyword"),
-                )
-                .unwrap();
-            output.flush().unwrap();
-        }
+        append_site_group(
+            &mut encoded,
+            site_group("ALPHA", geosite::domain::Type::Domain, "alpha.example"),
+        );
+        append_site_group(
+            &mut encoded,
+            site_group("BETA", geosite::domain::Type::Plain, "beta-keyword"),
+        );
         std::fs::write(&path, encoded).unwrap();
 
         let mut cache = ExternalRuleCache::default();

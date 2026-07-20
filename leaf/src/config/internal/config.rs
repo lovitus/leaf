@@ -4245,6 +4245,8 @@ pub struct FailOverOutboundSettings {
     pub health_check_success_percentage: u32,
     // @@protoc_insertion_point(field:FailOverOutboundSettings.stable_failover)
     pub stable_failover: bool,
+    // @@protoc_insertion_point(field:FailOverOutboundSettings.health_check_url)
+    pub health_check_url: ::std::string::String,
     // special fields
     // @@protoc_insertion_point(special_field:FailOverOutboundSettings.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -4326,6 +4328,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
                 144 => {
                     self.stable_failover = is.read_bool()?;
                 },
+                154 => {
+                    self.health_check_url = is.read_string()?;
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -4392,6 +4397,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         if self.stable_failover != false {
             my_size += 2 + 1;
         }
+        if !self.health_check_url.is_empty() {
+            my_size += ::protobuf::rt::string_size(19, &self.health_check_url);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -4452,6 +4460,9 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         if self.stable_failover != false {
             os.write_bool(18, self.stable_failover)?;
         }
+        if !self.health_check_url.is_empty() {
+            os.write_string(19, &self.health_check_url)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -4487,6 +4498,7 @@ impl ::protobuf::Message for FailOverOutboundSettings {
         self.health_check_attempts = 0;
         self.health_check_success_percentage = 0;
         self.stable_failover = false;
+        self.health_check_url.clear();
         self.special_fields.clear();
     }
 
@@ -4510,6 +4522,7 @@ impl ::protobuf::Message for FailOverOutboundSettings {
             health_check_attempts: 0,
             health_check_success_percentage: 0,
             stable_failover: false,
+            health_check_url: ::std::string::String::new(),
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance

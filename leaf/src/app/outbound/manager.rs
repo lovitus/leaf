@@ -4,8 +4,6 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(feature = "outbound-failover")]
-use tokio::sync::Mutex;
 #[cfg(feature = "outbound-select")]
 use tokio::sync::RwLock;
 
@@ -91,7 +89,6 @@ impl OutboundManager {
         #[cfg(feature = "plugin")] external_handlers: &mut super::plugin::ExternalHandlers,
         default_handler: &mut Option<String>,
         abort_handles: &mut Vec<AbortHandle>,
-        #[cfg(feature = "outbound-failover")] stable_attempt_gate: &Arc<Mutex<()>>,
     ) -> Result<()> {
         // If there are multiple outbounds with the same setting, we would want
         // a shared one to reduce memory usage. This vector is used as a cache for
@@ -512,6 +509,16 @@ impl OutboundManager {
                             } else {
                                 None
                             };
+                        let stable = if settings.stable_failover {
+                            Some(Arc::new(failover::StableFailover::new(
+                                actors.clone(),
+                                &settings.health_check_url,
+                                settings.health_check_timeout,
+                                dns_client.clone(),
+                            )?))
+                        } else {
+                            None
+                        };
                         let (stream, mut stream_abort_handles) = failover::StreamHandler::new(
                             actors.clone(),
                             settings.fail_timeout,
@@ -530,8 +537,7 @@ impl OutboundManager {
                             settings.health_check_wait,
                             settings.health_check_attempts,
                             settings.health_check_success_percentage,
-                            settings.stable_failover,
-                            stable_attempt_gate.clone(),
+                            stable.clone(),
                             dns_client.clone(),
                         );
                         let (datagram, mut datagram_abort_handles) = failover::DatagramHandler::new(
@@ -549,8 +555,7 @@ impl OutboundManager {
                             settings.health_check_wait,
                             settings.health_check_attempts,
                             settings.health_check_success_percentage,
-                            settings.stable_failover,
-                            stable_attempt_gate.clone(),
+                            stable,
                             dns_client.clone(),
                         );
                         let handler = HandlerBuilder::default()
@@ -824,8 +829,6 @@ impl OutboundManager {
         let mut external_handlers = super::plugin::ExternalHandlers::new();
         let mut default_handler: Option<String> = None;
         let mut abort_handles: Vec<AbortHandle> = Vec::new();
-        #[cfg(feature = "outbound-failover")]
-        let stable_attempt_gate = Arc::new(Mutex::new(()));
 
         #[cfg(feature = "outbound-select")]
         let mut selectors: super::Selectors = HashMap::new();
@@ -839,8 +842,6 @@ impl OutboundManager {
                 &mut external_handlers,
                 &mut default_handler,
                 &mut abort_handles,
-                #[cfg(feature = "outbound-failover")]
-                &stable_attempt_gate,
             )?;
             Self::load_selectors(
                 outbounds,
@@ -891,8 +892,6 @@ impl OutboundManager {
         let mut external_handlers = super::plugin::ExternalHandlers::new();
         let mut default_handler: Option<String> = None;
         let mut abort_handles: Vec<AbortHandle> = Vec::new();
-        #[cfg(feature = "outbound-failover")]
-        let stable_attempt_gate = Arc::new(Mutex::new(()));
         #[cfg(feature = "outbound-select")]
         let mut selectors: super::Selectors = HashMap::new();
         for _i in 0..4 {
@@ -904,8 +903,6 @@ impl OutboundManager {
                 &mut external_handlers,
                 &mut default_handler,
                 &mut abort_handles,
-                #[cfg(feature = "outbound-failover")]
-                &stable_attempt_gate,
             )?;
             Self::load_selectors(
                 outbounds,

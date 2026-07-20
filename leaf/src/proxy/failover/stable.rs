@@ -1,592 +1,486 @@
-use std::time::Duration;
-
-use tokio::{
-    sync::{Mutex, MutexGuard},
-    time::Instant,
+use std::{
+    io,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
-const OBSERVATION_INTERVAL: Duration = Duration::from_secs(15);
-const SWITCH_MIN_SPAN: Duration = Duration::from_secs(30);
-const OBSERVATION_THRESHOLD: u8 = 3;
-const OUTAGE_MAX_ATTEMPTS: u8 = 12;
-const OUTAGE_MAX_DURATION: Duration = Duration::from_secs(10 * 60);
-const DORMANT_HALF_OPEN_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const OUTAGE_BACKOFF: [Duration; 6] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(10),
-    Duration::from_secs(30),
+use futures::{
+    future::{abortable, AbortHandle},
+    stream::FuturesUnordered,
+    FutureExt, StreamExt,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
+    time::{timeout, Instant},
+};
+use url::{Host, Url};
+
+use crate::{app::SyncDnsClient, proxy::*, session::*};
+
+const DEFAULT_HEALTH_CHECK_URL: &str = "https://www.gstatic.com/generate_204";
+const FRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const CONFIRMATION_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+const INCONCLUSIVE_BACKOFF: [Duration; 3] = [
+    Duration::from_secs(15),
     Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
 ];
+const MAX_CONCURRENT_CHECKS: usize = 10;
+const MAX_RESPONSE_HEADER: usize = 16 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RequestDecision {
-    Active {
-        actor: usize,
-        canonical: usize,
-        recovery_probe: Option<usize>,
-    },
-    Comparative {
-        selected: usize,
-        provisional: usize,
-    },
-    ProbeOnly,
-    Reject,
+tokio::task_local! {
+    static HEALTH_PROBE: ();
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ObservationStreak {
-    count: u8,
-    first_at: Option<Instant>,
-    last_at: Option<Instant>,
+fn is_health_probe() -> bool {
+    HEALTH_PROBE.try_with(|_| ()).is_ok()
 }
 
-impl ObservationStreak {
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
+#[derive(Clone, Debug)]
+struct HealthTarget {
+    host: String,
+    authority: String,
+    port: u16,
+    path_and_query: String,
+    tls: bool,
+}
 
-    fn observe(&mut self, now: Instant) -> bool {
-        if self
-            .last_at
-            .is_some_and(|last| now.saturating_duration_since(last) < OBSERVATION_INTERVAL)
-        {
-            return false;
+impl HealthTarget {
+    fn parse(value: &str) -> io::Result<Self> {
+        let value = if value.trim().is_empty() {
+            DEFAULT_HEALTH_CHECK_URL
+        } else {
+            value.trim()
+        };
+        let url = Url::parse(value)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let tls = match url.scheme() {
+            "http" => false,
+            "https" => true,
+            scheme => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported fallback health-check URL scheme: {scheme}"),
+                ));
+            }
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fallback health-check URL must not contain credentials",
+            ));
         }
-        self.first_at.get_or_insert(now);
-        self.last_at = Some(now);
-        self.count = self.count.saturating_add(1);
-        self.count >= OBSERVATION_THRESHOLD
-            && self
-                .first_at
-                .is_some_and(|first| now.saturating_duration_since(first) >= SWITCH_MIN_SPAN)
+        let host = url
+            .host_str()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fallback health-check URL must contain a host",
+                )
+            })?
+            .to_owned();
+        let port = url.port_or_known_default().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "fallback health-check URL has no usable port",
+            )
+        })?;
+        let host_for_header = match url.host() {
+            Some(Host::Ipv6(address)) => format!("[{address}]"),
+            _ => host.clone(),
+        };
+        let authority = if url.port().is_some() {
+            format!("{host_for_header}:{port}")
+        } else {
+            host_for_header
+        };
+        let mut path_and_query = if url.path().is_empty() {
+            "/".to_owned()
+        } else {
+            url.path().to_owned()
+        };
+        if let Some(query) = url.query() {
+            path_and_query.push('?');
+            path_and_query.push_str(query);
+        }
+        Ok(Self {
+            host,
+            authority,
+            port,
+            path_and_query,
+            tls,
+        })
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Availability {
-    Active,
-    Outage {
-        started_at: Instant,
-        attempts: u8,
-        next_probe_at: Instant,
-    },
-    Dormant {
-        next_probe_at: Instant,
-    },
 }
 
 #[derive(Debug)]
-struct State {
-    selected: usize,
-    provisional: Option<usize>,
-    retry_after: Option<Instant>,
-    failure: ObservationStreak,
-    recovery: ObservationStreak,
-    availability: Availability,
+struct Control {
+    next_check_at: Instant,
+    checking: bool,
+    inconclusive_level: usize,
 }
 
-impl State {
-    fn new() -> Self {
+impl Control {
+    fn new(now: Instant) -> Self {
         Self {
-            selected: 0,
-            provisional: None,
-            retry_after: None,
-            failure: ObservationStreak::default(),
-            recovery: ObservationStreak::default(),
-            availability: Availability::Active,
+            next_check_at: now,
+            checking: false,
+            inconclusive_level: 0,
         }
+    }
+
+    fn try_start(&mut self, now: Instant) -> bool {
+        if self.checking || now < self.next_check_at {
+            return false;
+        }
+        self.checking = true;
+        true
+    }
+
+    fn finish_conclusive(&mut self, now: Instant) {
+        self.checking = false;
+        self.inconclusive_level = 0;
+        self.next_check_at = now + FRESH_INTERVAL;
+    }
+
+    fn finish_inconclusive(&mut self, now: Instant) {
+        self.checking = false;
+        let level = self.inconclusive_level.min(INCONCLUSIVE_BACKOFF.len() - 1);
+        self.next_check_at = now + INCONCLUSIVE_BACKOFF[level];
+        self.inconclusive_level = (level + 1).min(INCONCLUSIVE_BACKOFF.len() - 1);
     }
 }
 
-/// Preference-first failover state shared by all sessions of one network type.
+/// Demand-driven, preference-first selector shared by TCP and UDP handlers.
 ///
-/// Normal sessions do not acquire `attempt_gate`. Only the single owner that
-/// compares alternatives or performs an outage half-open probe holds it.
-pub(super) struct StableFailover {
-    actor_count: usize,
-    state: Mutex<State>,
-    attempt_gate: std::sync::Arc<Mutex<()>>,
+/// User sessions only read `selected`. Health is produced exclusively by
+/// independent HTTP(S) probes and therefore can never be contaminated by a
+/// user destination's reachability.
+pub(crate) struct StableFailover {
+    probe: ProbeSet,
+    selected: Arc<AtomicUsize>,
+    control: Arc<Mutex<Control>>,
+    task_abort: std::sync::Mutex<Option<AbortHandle>>,
+}
+
+#[derive(Clone)]
+struct ProbeSet {
+    actors: Vec<AnyOutboundHandler>,
+    target: HealthTarget,
+    timeout: Duration,
+    dns_client: SyncDnsClient,
 }
 
 impl StableFailover {
-    pub(super) fn new(actor_count: usize, attempt_gate: std::sync::Arc<Mutex<()>>) -> Self {
-        Self {
-            actor_count,
-            state: Mutex::new(State::new()),
-            attempt_gate,
+    pub(crate) fn new(
+        actors: Vec<AnyOutboundHandler>,
+        health_check_url: &str,
+        health_check_timeout: u32,
+        dns_client: SyncDnsClient,
+    ) -> io::Result<Self> {
+        if actors.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stable fallback requires at least one actor",
+            ));
         }
+        Ok(Self {
+            probe: ProbeSet {
+                actors,
+                target: HealthTarget::parse(health_check_url)?,
+                timeout: Duration::from_secs(u64::from(health_check_timeout.max(1))),
+                dns_client,
+            },
+            selected: Arc::new(AtomicUsize::new(0)),
+            control: Arc::new(Mutex::new(Control::new(Instant::now()))),
+            task_abort: std::sync::Mutex::new(None),
+        })
     }
 
-    pub(super) async fn decide(&self, now: Instant) -> RequestDecision {
-        let state = self.state.lock().await;
-        match state.availability {
-            Availability::Active => {
-                if state.retry_after.is_some_and(|deadline| now < deadline) {
-                    return RequestDecision::Reject;
-                }
-                if let Some(provisional) = state.provisional {
-                    if state.failure.last_at.is_some_and(|last| {
-                        now.saturating_duration_since(last) >= OBSERVATION_INTERVAL
-                    }) {
-                        return RequestDecision::Comparative {
-                            selected: state.selected,
-                            provisional,
-                        };
-                    }
-                    // Mihomo's fallback keeps new sessions on a known-working backup while
-                    // the preferred actor is unhealthy. Keep `selected` pinned until the
-                    // spaced comparison threshold is met, but do not reject traffic after
-                    // a provisional actor has already completed a real request.
-                    return RequestDecision::Active {
-                        actor: provisional,
-                        canonical: state.selected,
-                        recovery_probe: None,
-                    };
-                }
-                let recovery_probe = (state.selected > 0
-                    && state.recovery.last_at.is_none_or(|last| {
-                        now.saturating_duration_since(last) >= OBSERVATION_INTERVAL
-                    }))
-                .then_some(0);
-                RequestDecision::Active {
-                    actor: state.selected,
-                    canonical: state.selected,
-                    recovery_probe,
-                }
-            }
-            Availability::Outage { next_probe_at, .. }
-            | Availability::Dormant { next_probe_at }
-                if now >= next_probe_at =>
-            {
-                RequestDecision::ProbeOnly
-            }
-            Availability::Outage { .. } | Availability::Dormant { .. } => RequestDecision::Reject,
-        }
+    pub(crate) fn selected(&self) -> usize {
+        self.selected.load(Ordering::Acquire)
     }
 
-    pub(super) fn try_attempt_gate(&self) -> Option<MutexGuard<'_, ()>> {
-        self.attempt_gate.try_lock().ok()
-    }
-
-    pub(super) async fn selected(&self) -> usize {
-        self.state.lock().await.selected
-    }
-
-    pub(super) fn comparison_order(&self, selected: usize) -> Vec<usize> {
-        (0..self.actor_count)
-            .filter(|actor| *actor != selected)
-            .collect()
-    }
-
-    pub(super) fn outage_probe_order(&self, selected: usize) -> Vec<usize> {
-        let mut order = Vec::with_capacity(self.actor_count);
-        if self.actor_count > 0 {
-            order.push(0);
-        }
-        if selected < self.actor_count && selected != 0 {
-            order.push(selected);
-        }
-        for actor in 0..self.actor_count {
-            if !order.contains(&actor) {
-                order.push(actor);
-            }
-        }
-        order
-    }
-
-    pub(super) async fn record_selected_success(&self, actor: usize) {
-        let mut state = self.state.lock().await;
-        if actor == state.selected {
-            state.failure.reset();
-            state.provisional = None;
-            state.retry_after = None;
-        }
-        if matches!(state.availability, Availability::Outage { .. }) {
-            state.availability = Availability::Active;
-        }
-    }
-
-    pub(super) async fn record_differential_success(
-        &self,
-        failed_actor: usize,
-        successful_actor: usize,
-        now: Instant,
-    ) {
-        let mut state = self.state.lock().await;
-        if !matches!(state.availability, Availability::Active) || failed_actor != state.selected {
+    pub(crate) async fn touch(&self) {
+        if is_health_probe() {
             return;
         }
-
-        if successful_actor < state.selected {
-            state.retry_after = None;
-            if state.recovery.observe(now) {
-                state.selected = successful_actor;
-                state.failure.reset();
-                state.recovery.reset();
-                state.provisional = None;
-            }
+        let Ok(mut control) = self.control.try_lock() else {
+            return;
+        };
+        if !control.try_start(Instant::now()) {
             return;
         }
+        drop(control);
 
-        if successful_actor > state.selected {
-            state.retry_after = None;
-            state.provisional = Some(successful_actor);
-            if state.failure.observe(now) {
-                state.selected = successful_actor;
-                state.failure.reset();
-                state.recovery.reset();
-                state.provisional = None;
-            }
+        let (task, abort_handle) = abortable(run_session(
+            self.probe.clone(),
+            self.selected.clone(),
+            self.control.clone(),
+        ));
+        *self.task_abort.lock().expect("fallback task lock poisoned") = Some(abort_handle);
+        tokio::spawn(task.map(|_| ()));
+    }
+}
+
+impl Drop for StableFailover {
+    fn drop(&mut self) {
+        if let Some(abort_handle) = self
+            .task_abort
+            .lock()
+            .expect("fallback task lock poisoned")
+            .take()
+        {
+            abort_handle.abort();
+        }
+    }
+}
+
+async fn run_session(probe: ProbeSet, selected: Arc<AtomicUsize>, control: Arc<Mutex<Control>>) {
+    let current = selected.load(Ordering::Acquire);
+    let Some(candidate) = probe.first_healthy().await else {
+        finish(&control, false).await;
+        return;
+    };
+    if candidate == current {
+        finish(&control, true).await;
+        return;
+    }
+
+    let mut rounds = vec![Some(candidate)];
+    for delay in CONFIRMATION_DELAYS {
+        tokio::time::sleep(delay).await;
+        let desired = probe.first_healthy().await;
+        rounds.push(desired);
+        if desired != Some(candidate) {
+            finish(&control, desired == Some(current)).await;
+            return;
         }
     }
 
-    pub(super) async fn start_comparison(&self, now: Instant) {
-        self.state.lock().await.retry_after = Some(now + OBSERVATION_INTERVAL);
+    if let Some(candidate) = confirmed_switch(current, &rounds) {
+        selected.store(candidate, Ordering::Release);
     }
+    finish(&control, true).await;
+}
 
-    pub(super) async fn record_comparison_failure(&self, now: Instant) {
-        let mut state = self.state.lock().await;
-        state.retry_after = Some(now + OBSERVATION_INTERVAL);
-        if state.provisional.is_some() {
-            state.failure.last_at = Some(now);
+async fn finish(control: &Mutex<Control>, conclusive: bool) {
+    let mut control = control.lock().await;
+    if conclusive {
+        control.finish_conclusive(Instant::now());
+    } else {
+        control.finish_inconclusive(Instant::now());
+    }
+}
+
+impl ProbeSet {
+    async fn first_healthy(&self) -> Option<usize> {
+        let mut results = vec![None; self.actors.len()];
+        let mut next = 0usize;
+        let mut pending = FuturesUnordered::new();
+        while next < self.actors.len() && pending.len() < MAX_CONCURRENT_CHECKS {
+            pending.push(self.check_actor(next));
+            next += 1;
         }
-    }
 
-    pub(super) async fn record_recovery_failure(&self, now: Instant) {
-        let mut state = self.state.lock().await;
-        state.recovery.reset();
-        state.recovery.last_at = Some(now);
-    }
-
-    pub(super) async fn enter_outage(&self, now: Instant) {
-        let mut state = self.state.lock().await;
-        if !matches!(state.availability, Availability::Outage { .. }) {
-            state.provisional = None;
-            state.retry_after = None;
-            state.availability = Availability::Outage {
-                started_at: now,
-                attempts: 0,
-                next_probe_at: now + OUTAGE_BACKOFF[0],
-            };
-        }
-    }
-
-    pub(super) async fn record_outage_probe_success(&self, actor: usize, now: Instant) {
-        let mut state = self.state.lock().await;
-        state.availability = Availability::Active;
-        state.retry_after = None;
-        if actor == state.selected {
-            state.failure.reset();
-            state.provisional = None;
-        } else if actor < state.selected {
-            if state.recovery.observe(now) {
-                state.selected = actor;
-                state.failure.reset();
-                state.recovery.reset();
-                state.provisional = None;
-            }
-        } else {
-            state.provisional = Some(actor);
-            if state.failure.observe(now) {
-                state.selected = actor;
-                state.failure.reset();
-                state.recovery.reset();
-                state.provisional = None;
-            }
-        }
-    }
-
-    pub(super) async fn record_outage_probe_failure(&self, now: Instant) {
-        let mut state = self.state.lock().await;
-        match state.availability {
-            Availability::Outage {
-                started_at,
-                attempts,
-                ..
-            } => {
-                let attempts = attempts.saturating_add(1);
-                if attempts >= OUTAGE_MAX_ATTEMPTS
-                    || now.saturating_duration_since(started_at) >= OUTAGE_MAX_DURATION
-                {
-                    state.availability = Availability::Dormant {
-                        next_probe_at: now + DORMANT_HALF_OPEN_INTERVAL,
-                    };
-                } else {
-                    let index = usize::from(attempts).min(OUTAGE_BACKOFF.len() - 1);
-                    state.availability = Availability::Outage {
-                        started_at,
-                        attempts,
-                        next_probe_at: now + OUTAGE_BACKOFF[index],
-                    };
+        while let Some((index, healthy)) = pending.next().await {
+            results[index] = Some(healthy);
+            for result in &results {
+                match result {
+                    Some(false) => continue,
+                    Some(true) => return results.iter().position(|item| *item == Some(true)),
+                    None => break,
                 }
             }
-            Availability::Dormant { .. } => {
-                state.availability = Availability::Dormant {
-                    next_probe_at: now + DORMANT_HALF_OPEN_INTERVAL,
-                };
+            if next < self.actors.len() {
+                pending.push(self.check_actor(next));
+                next += 1;
             }
-            Availability::Active => {}
+        }
+        None
+    }
+
+    async fn check_actor(&self, index: usize) -> (usize, bool) {
+        let actor = self.actors[index].clone();
+        let target = self.target.clone();
+        let dns_client = self.dns_client.clone();
+        let result = timeout(
+            self.timeout,
+            HEALTH_PROBE.scope(
+                (),
+                async move { probe_actor(actor, target, dns_client).await },
+            ),
+        )
+        .await;
+        (index, matches!(result, Ok(Ok(()))))
+    }
+}
+
+fn confirmed_switch(selected: usize, rounds: &[Option<usize>]) -> Option<usize> {
+    let candidate = rounds.first().copied().flatten()?;
+    (candidate != selected
+        && rounds.len() == 3
+        && rounds.iter().all(|desired| *desired == Some(candidate)))
+    .then_some(candidate)
+}
+
+async fn probe_actor(
+    actor: AnyOutboundHandler,
+    target: HealthTarget,
+    dns_client: SyncDnsClient,
+) -> io::Result<()> {
+    let session = Session {
+        destination: SocksAddr::Domain(target.host.clone(), target.port),
+        new_conn_once: true,
+        ..Default::default()
+    };
+    let transport = connect_stream_outbound(&session, dns_client.clone(), &actor).await?;
+    let mut stream = actor.stream()?.handle(&session, None, transport).await?;
+
+    if target.tls {
+        let tls = crate::proxy::tls::outbound::StreamHandler::new(
+            target.host.clone(),
+            vec![],
+            None,
+            None,
+            false,
+            false,
+            false,
+            None,
+            dns_client,
+        )
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        stream = tls.handle(&session, None, Some(stream)).await?;
+    }
+
+    let request = format!(
+        "HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: leaf-health-check/1\r\nConnection: close\r\n\r\n",
+        target.path_and_query, target.authority
+    );
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut response = Vec::with_capacity(1024);
+    loop {
+        if response.len() >= MAX_RESPONSE_HEADER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "fallback health-check response headers are too large",
+            ));
+        }
+        let mut chunk = [0u8; 1024];
+        let count = stream.read(&mut chunk).await?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "fallback health-check response ended before its headers",
+            ));
+        }
+        response.extend_from_slice(&chunk[..count]);
+        if response.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
         }
     }
 
-    #[cfg(test)]
-    async fn failure_count(&self) -> u8 {
-        self.state.lock().await.failure.count
+    let status = parse_status(&response)?;
+    if (100..400).contains(&status) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "fallback health-check returned HTTP {status}"
+        )))
     }
+}
+
+fn parse_status(response: &[u8]) -> io::Result<u16> {
+    let line_end = response
+        .windows(2)
+        .position(|window| window == b"\r\n")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status line"))?;
+    let line = std::str::from_utf8(&response[..line_end])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut fields = line.split_ascii_whitespace();
+    let version = fields.next().unwrap_or_default();
+    let status = fields.next().unwrap_or_default();
+    if !version.starts_with("HTTP/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HTTP status line",
+        ));
+    }
+    status
+        .parse::<u16>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn stable(actor_count: usize) -> StableFailover {
-        StableFailover::new(actor_count, std::sync::Arc::new(Mutex::new(())))
+    #[test]
+    fn default_and_override_health_urls_are_strict() {
+        let default = HealthTarget::parse("").unwrap();
+        assert_eq!(default.host, "www.gstatic.com");
+        assert_eq!(default.port, 443);
+        assert_eq!(default.path_and_query, "/generate_204");
+        assert!(default.tls);
+
+        let custom = HealthTarget::parse("http://[::1]:8080/ready?full=1").unwrap();
+        assert_eq!(custom.authority, "[::1]:8080");
+        assert_eq!(custom.path_and_query, "/ready?full=1");
+        assert!(!custom.tls);
+        assert!(HealthTarget::parse("ftp://example.com/check").is_err());
+        assert!(HealthTarget::parse("https://user:pass@example.com/check").is_err());
     }
 
-    #[tokio::test]
-    async fn switches_only_after_three_spaced_differential_failures() {
-        let state = stable(2);
-        let start = Instant::now();
-        state.record_differential_success(0, 1, start).await;
-        state
-            .record_differential_success(0, 1, start + Duration::from_secs(15))
-            .await;
-        assert_eq!(state.selected().await, 0);
-        state
-            .record_differential_success(0, 1, start + Duration::from_secs(30))
-            .await;
-        assert_eq!(state.selected().await, 1);
-    }
-
-    #[tokio::test]
-    async fn burst_failures_count_as_one_round() {
-        let state = stable(2);
-        let start = Instant::now();
-        for offset in 0..10 {
-            state
-                .record_differential_success(0, 1, start + Duration::from_millis(offset))
-                .await;
+    #[test]
+    fn only_non_error_http_status_classes_are_healthy() {
+        for status in [100, 204, 302, 399] {
+            assert_eq!(
+                parse_status(format!("HTTP/1.1 {status} test\r\n\r\n").as_bytes()).unwrap(),
+                status
+            );
+            assert!((100..400).contains(&status));
         }
-        assert_eq!(state.failure_count().await, 1);
-        assert_eq!(state.selected().await, 0);
-    }
-
-    #[tokio::test]
-    async fn provisional_actor_serves_requests_without_replacing_the_pinned_actor_early() {
-        let state = stable(2);
-        let start = Instant::now();
-        state.record_differential_success(0, 1, start).await;
-        assert_eq!(
-            state.decide(start + Duration::from_secs(1)).await,
-            RequestDecision::Active {
-                actor: 1,
-                canonical: 0,
-                recovery_probe: None,
-            }
-        );
-        assert_eq!(
-            state.decide(start + Duration::from_secs(15)).await,
-            RequestDecision::Comparative {
-                selected: 0,
-                provisional: 1,
-            }
-        );
-        state.record_selected_success(0).await;
-        assert_eq!(
-            state.decide(start + Duration::from_secs(16)).await,
-            RequestDecision::Active {
-                actor: 0,
-                canonical: 0,
-                recovery_probe: None,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_comparison_is_cooled_down_without_advancing_the_streak() {
-        let state = stable(2);
-        let start = Instant::now();
-        state.record_differential_success(0, 1, start).await;
-        state
-            .start_comparison(start + Duration::from_secs(15))
-            .await;
-        state
-            .record_comparison_failure(start + Duration::from_secs(16))
-            .await;
-        assert_eq!(state.failure_count().await, 1);
-        assert_eq!(
-            state.decide(start + Duration::from_secs(30)).await,
-            RequestDecision::Reject
-        );
-        assert_eq!(
-            state.decide(start + Duration::from_secs(31)).await,
-            RequestDecision::Comparative {
-                selected: 0,
-                provisional: 1,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn recovery_failure_is_not_retried_for_every_request() {
-        let state = stable(2);
-        let start = Instant::now();
-        for offset in [0, 15, 30] {
-            state
-                .record_differential_success(0, 1, start + Duration::from_secs(offset))
-                .await;
+        for status in [400, 404, 500, 599] {
+            assert!(!(100..400).contains(&status));
         }
-        assert_eq!(state.selected().await, 1);
-        state
-            .record_recovery_failure(start + Duration::from_secs(45))
-            .await;
-        assert_eq!(
-            state.decide(start + Duration::from_secs(46)).await,
-            RequestDecision::Active {
-                actor: 1,
-                canonical: 1,
-                recovery_probe: None,
-            }
-        );
-        assert_eq!(
-            state.decide(start + Duration::from_secs(60)).await,
-            RequestDecision::Active {
-                actor: 1,
-                canonical: 1,
-                recovery_probe: Some(0),
-            }
-        );
+        assert!(parse_status(b"not-http\r\n\r\n").is_err());
     }
 
-    #[tokio::test]
-    async fn all_failed_enters_outage_without_changing_selection() {
-        let state = stable(2);
+    #[test]
+    fn traffic_gate_is_singleflight_and_freshness_bounded() {
         let start = Instant::now();
-        state.record_differential_success(0, 1, start).await;
-        state.enter_outage(start + Duration::from_secs(1)).await;
-        assert_eq!(state.selected().await, 0);
-        assert_eq!(state.failure_count().await, 1);
-        assert_eq!(
-            state.decide(start + Duration::from_millis(1500)).await,
-            RequestDecision::Reject
-        );
-        assert_eq!(
-            state.decide(start + Duration::from_secs(2)).await,
-            RequestDecision::ProbeOnly
-        );
+        let mut control = Control::new(start);
+        assert!(control.try_start(start));
+        assert!(!control.try_start(start));
+        control.finish_conclusive(start);
+        assert!(!control.try_start(start + Duration::from_secs(299)));
+        assert!(control.try_start(start + Duration::from_secs(300)));
     }
 
-    #[tokio::test]
-    async fn repeated_total_outage_never_changes_the_pinned_actor() {
-        let state = stable(2);
+    #[test]
+    fn inconclusive_sessions_back_off_without_a_timer() {
         let start = Instant::now();
-        state.enter_outage(start).await;
-        for attempt in 0..OUTAGE_MAX_ATTEMPTS {
-            state
-                .record_outage_probe_failure(start + Duration::from_secs(u64::from(attempt + 1)))
-                .await;
+        let mut control = Control::new(start);
+        for (elapsed, delay) in [(0, 15), (15, 60), (75, 300), (375, 300)] {
+            let now = start + Duration::from_secs(elapsed);
+            assert!(control.try_start(now));
+            control.finish_inconclusive(now);
+            assert!(!control.try_start(now + Duration::from_secs(delay - 1)));
         }
-        assert_eq!(state.selected().await, 0);
-        assert_eq!(state.failure_count().await, 0);
     }
 
-    #[tokio::test]
-    async fn backup_only_recovery_still_requires_three_differential_rounds() {
-        let state = stable(2);
-        let start = Instant::now();
-        for offset in [0, 15] {
-            state
-                .enter_outage(start + Duration::from_secs(offset))
-                .await;
-            state
-                .record_outage_probe_success(1, start + Duration::from_secs(offset))
-                .await;
-            assert_eq!(state.selected().await, 0);
-        }
-        state.enter_outage(start + Duration::from_secs(30)).await;
-        state
-            .record_outage_probe_success(1, start + Duration::from_secs(30))
-            .await;
-        assert_eq!(state.selected().await, 1);
-    }
-
-    #[tokio::test]
-    async fn pinned_actor_success_clears_degradation_evidence() {
-        let state = stable(2);
-        let start = Instant::now();
-        state.record_differential_success(0, 1, start).await;
-        state
-            .record_differential_success(0, 1, start + Duration::from_secs(15))
-            .await;
-        assert_eq!(state.failure_count().await, 2);
-
-        state.record_selected_success(0).await;
-        assert_eq!(state.failure_count().await, 0);
-        assert_eq!(state.selected().await, 0);
-    }
-
-    #[tokio::test]
-    async fn recovery_requires_three_spaced_successes() {
-        let state = stable(2);
-        let start = Instant::now();
-        for offset in [0, 15, 30] {
-            state
-                .record_differential_success(0, 1, start + Duration::from_secs(offset))
-                .await;
-        }
-        assert_eq!(state.selected().await, 1);
-        for offset in [45, 60] {
-            state
-                .record_differential_success(1, 0, start + Duration::from_secs(offset))
-                .await;
-        }
-        assert_eq!(state.selected().await, 1);
-        state
-            .record_differential_success(1, 0, start + Duration::from_secs(75))
-            .await;
-        assert_eq!(state.selected().await, 0);
-    }
-
-    #[tokio::test]
-    async fn only_one_comparative_attempt_is_in_flight() {
-        let state = stable(2);
-        let permit = state.try_attempt_gate().expect("first permit");
-        assert!(state.try_attempt_gate().is_none());
-        drop(permit);
-        assert!(state.try_attempt_gate().is_some());
-    }
-
-    #[tokio::test]
-    async fn runtime_gate_is_shared_by_independent_groups() {
-        let gate = std::sync::Arc::new(Mutex::new(()));
-        let first = StableFailover::new(2, gate.clone());
-        let second = StableFailover::new(3, gate);
-        let permit = first.try_attempt_gate().expect("first group permit");
-        assert!(second.try_attempt_gate().is_none());
-        drop(permit);
-        assert!(second.try_attempt_gate().is_some());
-    }
-
-    #[tokio::test]
-    async fn outage_budget_enters_dormant_and_half_opens_only_after_five_minutes() {
-        let state = stable(2);
-        let start = Instant::now();
-        state.enter_outage(start).await;
-        for attempt in 0..OUTAGE_MAX_ATTEMPTS {
-            state
-                .record_outage_probe_failure(start + Duration::from_secs(u64::from(attempt + 1)))
-                .await;
-        }
-        let dormant_at = start + Duration::from_secs(u64::from(OUTAGE_MAX_ATTEMPTS));
-        assert_eq!(
-            state.decide(dormant_at + Duration::from_secs(299)).await,
-            RequestDecision::Reject
-        );
-        assert_eq!(
-            state.decide(dormant_at + Duration::from_secs(300)).await,
-            RequestDecision::ProbeOnly
-        );
+    #[test]
+    fn switching_and_failback_require_three_identical_url_rounds() {
+        assert_eq!(confirmed_switch(0, &[Some(1), Some(1)]), None);
+        assert_eq!(confirmed_switch(0, &[Some(1), Some(1), Some(1)]), Some(1));
+        assert_eq!(confirmed_switch(1, &[Some(0), Some(0), Some(0)]), Some(0));
+        assert_eq!(confirmed_switch(0, &[Some(1), Some(2), Some(1)]), None);
+        assert_eq!(confirmed_switch(1, &[None, None, None]), None);
+        assert_eq!(confirmed_switch(1, &[Some(1), Some(1), Some(1)]), None);
     }
 }

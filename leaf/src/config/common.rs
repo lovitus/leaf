@@ -320,6 +320,8 @@ pub struct FailOverOutboundSettings {
     pub fallback_cache: Option<bool>,
     #[serde(rename = "stableFailover", alias = "stable_failover")]
     pub stable_failover: Option<bool>,
+    #[serde(rename = "healthCheckUrl", alias = "health_check_url")]
+    pub health_check_url: Option<String>,
     #[serde(rename = "cacheSize", alias = "cache_size")]
     pub cache_size: Option<u32>,
     #[serde(rename = "cacheTimeout", alias = "cache_timeout")]
@@ -1337,6 +1339,10 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         settings.failover = ext_settings.failover.unwrap_or(true);
                         settings.fallback_cache = ext_settings.fallback_cache.unwrap_or(false);
                         settings.stable_failover = ext_settings.stable_failover.unwrap_or(false);
+                        settings.health_check_url = ext_settings
+                            .health_check_url
+                            .clone()
+                            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_owned());
                         settings.cache_size = ext_settings.cache_size.unwrap_or(256);
                         settings.cache_timeout = ext_settings.cache_timeout.unwrap_or(60); // 60 mins
                         let settings = settings.write_to_bytes().unwrap();

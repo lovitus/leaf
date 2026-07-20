@@ -20,6 +20,7 @@ mod stable;
 pub mod stream;
 
 pub use datagram::Handler as DatagramHandler;
+pub(crate) use stable::StableFailover;
 pub use stream::Handler as StreamHandler;
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]

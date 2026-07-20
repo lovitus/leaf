@@ -109,7 +109,8 @@ fn stable_failover_is_encoded_for_the_runtime() {
                     "settings": {
                         "actors": ["direct"],
                         "healthCheck": false,
-                        "stableFailover": true
+                        "stableFailover": true,
+                        "healthCheckUrl": "https://probe.example/ready"
                     }
                 }
             ]
@@ -126,6 +127,7 @@ fn stable_failover_is_encoded_for_the_runtime() {
             .unwrap();
     assert!(settings.stable_failover);
     assert!(!settings.health_check);
+    assert_eq!(settings.health_check_url, "https://probe.example/ready");
 }
 
 #[test]

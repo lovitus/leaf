@@ -277,6 +277,8 @@ message FailOverOutboundSettings {
 	// Keep the configured preference pinned and change it only after bounded,
 	// differential failure or recovery observations.
 	bool stable_failover = 18;
+	// HTTP(S) URL used by demand-driven stable fallback health checks.
+	string health_check_url = 19;
 }
 
 message SelectOutboundSettings {

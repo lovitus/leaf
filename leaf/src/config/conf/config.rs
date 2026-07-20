@@ -157,6 +157,7 @@ pub struct ProxyGroup {
     pub failover: Option<bool>,
     pub fallback_cache: Option<bool>,
     pub stable_failover: Option<bool>,
+    pub health_check_url: Option<String>,
     pub cache_size: Option<u32>,
     pub cache_timeout: Option<u32>,
     pub last_resort: Option<String>,
@@ -190,6 +191,7 @@ impl Default for ProxyGroup {
             failover: None,
             fallback_cache: None,
             stable_failover: None,
+            health_check_url: None,
             cache_size: None,
             cache_timeout: None,
             last_resort: None,
@@ -831,6 +833,9 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                     }
                     "stable-failover" => {
                         group.stable_failover = if v == "true" { Some(true) } else { Some(false) };
+                    }
+                    "health-check-url" => {
+                        group.health_check_url = Some(v.to_owned());
                     }
                     "cache-size" => {
                         let i = v.parse().ok();
@@ -1495,6 +1500,7 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                                 failover: ext_proxy_group.failover,
                                 fallback_cache: ext_proxy_group.fallback_cache,
                                 stable_failover: ext_proxy_group.stable_failover,
+                                health_check_url: ext_proxy_group.health_check_url.clone(),
                                 cache_size: ext_proxy_group.cache_size,
                                 cache_timeout: ext_proxy_group.cache_timeout,
                             }),
