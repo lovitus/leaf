@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use futures::TryFutureExt;
+use futures::{stream::FuturesUnordered, StreamExt, TryFutureExt};
 use rustls::pki_types::CertificateDer;
 use rustls_pemfile::certs;
 use tokio::sync::RwLock;
@@ -120,6 +120,39 @@ impl Manager {
 }
 
 impl Manager {
+    async fn connect_addr(
+        &self,
+        connect_addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<(quinn::Connection, quinn::RecvStream, quinn::SendStream)> {
+        let bind_addr = if connect_addr.is_ipv4() {
+            "0.0.0.0:0".parse().unwrap()
+        } else {
+            "[::]:0".parse().unwrap()
+        };
+        let socket = self
+            .new_udp_socket(&bind_addr)
+            .instrument(tracing::Span::current())
+            .await?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket.into_std()?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        endpoint.set_default_client_config(self.client_config.clone());
+
+        let dial_timeout = Duration::from_secs(*crate::option::OUTBOUND_DIAL_TIMEOUT);
+        let connecting = endpoint.connect(connect_addr, server_name)?;
+        let conn = timeout(dial_timeout, connecting)
+            .await
+            .map_err(|_| anyhow!("connect quic timed out"))??;
+        let (send, recv) = timeout(dial_timeout, conn.open_bi())
+            .await
+            .map_err(|_| anyhow!("open quic stream timed out"))??;
+        Ok((conn, recv, send))
+    }
+
     pub async fn new_stream(
         &self,
     ) -> Result<QuicProxyStream<quinn::RecvStream, quinn::SendStream>> {
@@ -160,18 +193,6 @@ impl Manager {
             }
         }
 
-        // FIXME A better indicator.
-        let socket = self
-            .new_udp_socket(&crate::option::UNSPECIFIED_BIND_ADDR)
-            .instrument(tracing::Span::current())
-            .await?;
-        let mut endpoint = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            socket.into_std()?,
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        endpoint.set_default_client_config(self.client_config.clone());
         let ips = {
             self.dns_client
                 .read()
@@ -186,47 +207,36 @@ impl Manager {
         }
         let server_name = self.server_name.as_ref().unwrap_or(&self.address);
         let mut last_err: Option<anyhow::Error> = None;
-        for ip in ips {
-            let connect_addr = SocketAddr::new(ip, self.port);
-            let connecting = match endpoint.connect(connect_addr, server_name) {
-                Ok(c) => c,
-                Err(e) => {
-                    last_err = Some(e.into());
-                    continue;
-                }
-            };
-            let conn = match timeout(dial_timeout, connecting).await {
-                Ok(Ok(c)) => c,
-                Ok(Err(e)) => {
-                    last_err = Some(e.into());
-                    continue;
-                }
-                Err(_) => {
-                    last_err = Some(anyhow!("connect quic timed out"));
-                    continue;
-                }
-            };
-            let (send, recv) = match timeout(dial_timeout, conn.open_bi()).await {
-                Ok(Ok(x)) => x,
-                Ok(Err(e)) => {
-                    last_err = Some(e.into());
-                    continue;
-                }
-                Err(_) => {
-                    last_err = Some(anyhow!("open quic stream timed out"));
-                    continue;
-                }
-            };
-
-            let mut conns = self.connections.write().await;
-            if conns.len() >= 4 {
-                conns.swap_remove(0);
+        let dial_concurrency = (*crate::option::OUTBOUND_DIAL_CONCURRENCY).max(2);
+        for batch in ips.chunks(dial_concurrency) {
+            let tasks = FuturesUnordered::new();
+            for (attempt_index, ip) in batch.iter().copied().enumerate() {
+                let connect_addr = SocketAddr::new(ip, self.port);
+                tasks.push(async move {
+                    if attempt_index > 0 {
+                        tokio::time::sleep(Duration::from_millis(
+                            *crate::option::DNS_DUALSTACK_DELAY_MS,
+                        ))
+                        .await;
+                    }
+                    self.connect_addr(connect_addr, server_name).await
+                });
             }
-            conns.push(conn);
-
-            trace!("opened quic stream on new connection",);
-
-            return Ok(QuicProxyStream { recv, send });
+            tokio::pin!(tasks);
+            while let Some(result) = tasks.next().await {
+                match result {
+                    Ok((conn, recv, send)) => {
+                        let mut conns = self.connections.write().await;
+                        if conns.len() >= 4 {
+                            conns.swap_remove(0);
+                        }
+                        conns.push(conn);
+                        trace!("opened quic stream on new connection");
+                        return Ok(QuicProxyStream { recv, send });
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
         }
 
         Err(last_err.unwrap_or_else(|| anyhow!("connect quic failed")))
