@@ -663,9 +663,12 @@ pub fn new(
     let settings = TunInboundSettings::parse_from_bytes(&inbound.settings)?;
 
     let mut cfg = tun::Configuration::default();
-    if settings.fd >= 0 {
+    // An external packet endpoint already owns packet I/O. Do not validate or configure
+    // OS-TUN-only fields: embedded callers intentionally provide fd = -1 without an address,
+    // gateway, or netmask.
+    if external_packet_endpoint.is_none() && settings.fd >= 0 {
         cfg.raw_fd(settings.fd);
-    } else if settings.auto {
+    } else if external_packet_endpoint.is_none() && settings.auto {
         cfg.tun_name(&*option::DEFAULT_TUN_NAME)
             .address(&*option::DEFAULT_TUN_IPV4_ADDR)
             .destination(&*option::DEFAULT_TUN_IPV4_GW)
@@ -677,7 +680,7 @@ pub fn new(
         }
 
         cfg.up();
-    } else {
+    } else if external_packet_endpoint.is_none() {
         cfg.tun_name(settings.name)
             .address(settings.address)
             .destination(settings.gateway)
