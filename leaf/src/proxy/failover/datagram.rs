@@ -202,3 +202,121 @@ impl OutboundDatagramHandler for Handler {
         Err(io::Error::other("all outbound attempts failed"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use protobuf::MessageField;
+    use tokio::sync::RwLock;
+
+    use crate::{
+        app::dns::DnsClient,
+        config,
+        proxy::outbound::HandlerBuilder,
+        session::{Network, SocksAddr},
+    };
+
+    use super::*;
+
+    struct FailingDatagram {
+        user_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl OutboundDatagramHandler for FailingDatagram {
+        fn connect_addr(&self) -> OutboundConnect {
+            OutboundConnect::Unknown
+        }
+
+        fn transport_type(&self) -> DatagramTransportType {
+            DatagramTransportType::Unknown
+        }
+
+        async fn handle<'a>(
+            &'a self,
+            sess: &'a Session,
+            _transport: Option<AnyOutboundTransport>,
+        ) -> io::Result<AnyOutboundDatagram> {
+            if sess.destination.host() == "user.example" {
+                self.user_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(io::Error::other("controlled datagram failure"))
+        }
+    }
+
+    struct ProbeStream;
+
+    #[async_trait]
+    impl OutboundStreamHandler for ProbeStream {
+        fn connect_addr(&self) -> OutboundConnect {
+            OutboundConnect::Unknown
+        }
+
+        async fn handle<'a>(
+            &'a self,
+            _sess: &'a Session,
+            _lhs: Option<&mut AnyStream>,
+            _stream: Option<AnyStream>,
+        ) -> io::Result<AnyStream> {
+            Err(io::Error::other("controlled probe failure"))
+        }
+    }
+
+    fn dns_client() -> SyncDnsClient {
+        let mut dns = config::Dns::new();
+        dns.servers.push("1.1.1.1".to_owned());
+        Arc::new(RwLock::new(
+            DnsClient::new(&MessageField::some(dns)).unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn stable_user_failure_never_attempts_the_next_datagram_actor() {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let actors = [first_calls.clone(), second_calls.clone()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, calls)| {
+                HandlerBuilder::default()
+                    .tag(format!("actor-{index}"))
+                    .stream_handler(Arc::new(ProbeStream))
+                    .datagram_handler(Arc::new(FailingDatagram { user_calls: calls }))
+                    .build()
+            })
+            .collect::<Vec<_>>();
+        let dns = dns_client();
+        let stable = Arc::new(
+            StableFailover::new(actors.clone(), "http://127.0.0.1:9/health", 1, dns.clone())
+                .unwrap(),
+        );
+        let (handler, _) = Handler::new(
+            actors,
+            1,
+            false,
+            300,
+            true,
+            None,
+            5,
+            0,
+            900,
+            vec![],
+            false,
+            false,
+            1,
+            50,
+            Some(stable),
+            dns,
+        );
+        let session = Session {
+            network: Network::Udp,
+            destination: SocksAddr::Domain("user.example".to_owned(), 443),
+            ..Default::default()
+        };
+
+        assert!(handler.handle(&session, None).await.is_err());
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 0);
+    }
+}
