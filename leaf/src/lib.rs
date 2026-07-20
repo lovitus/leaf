@@ -30,16 +30,10 @@ use crate::app::api::api_server::ApiServer;
 pub mod app;
 pub mod common;
 pub mod config;
-mod external_packet;
 pub mod option;
 pub mod proxy;
 pub mod session;
 pub mod util;
-
-pub use external_packet::{
-    ExternalPacketEndpoint, PacketBatch, MAX_PACKET_BATCH_BYTES, MAX_PACKET_BATCH_PACKETS,
-    PACKET_BATCH_CHANNEL_CAPACITY,
-};
 
 #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
 pub mod mobile;
@@ -437,22 +431,6 @@ pub struct StartOptions {
 }
 
 pub fn start(rt_id: RuntimeId, opts: StartOptions) -> Result<(), Error> {
-    start_inner(rt_id, opts, None)
-}
-
-pub fn start_with_external_packet_endpoint(
-    rt_id: RuntimeId,
-    opts: StartOptions,
-    endpoint: ExternalPacketEndpoint,
-) -> Result<(), Error> {
-    start_inner(rt_id, opts, Some(endpoint))
-}
-
-fn start_inner(
-    rt_id: RuntimeId,
-    opts: StartOptions,
-    external_packet_endpoint: Option<ExternalPacketEndpoint>,
-) -> Result<(), Error> {
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
@@ -504,13 +482,8 @@ fn start_inner(
     });
 
     let nat_manager = Arc::new(NatManager::new(dispatcher.clone()));
-    let inbound_manager = InboundManager::new(
-        &config.inbounds,
-        dispatcher,
-        nat_manager,
-        external_packet_endpoint,
-    )
-    .map_err(Error::Config)?;
+    let inbound_manager =
+        InboundManager::new(&config.inbounds, dispatcher, nat_manager).map_err(Error::Config)?;
     let mut inbound_net_runners = inbound_manager
         .get_network_runners()
         .map_err(Error::Config)?;
