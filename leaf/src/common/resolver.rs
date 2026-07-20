@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 
 use anyhow::{anyhow, Result};
-use futures::TryFutureExt;
 use rand::prelude::SliceRandom;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -19,13 +18,31 @@ impl Resolver {
         address: &'a String,
         port: &'a u16,
     ) -> Result<Self> {
+        Self::new_with_role(dns_client, address, port, true).await
+    }
+
+    pub async fn new_direct<'a>(
+        dns_client: SyncDnsClient,
+        address: &'a String,
+        port: &'a u16,
+    ) -> Result<Self> {
+        Self::new_with_role(dns_client, address, port, false).await
+    }
+
+    async fn new_with_role(
+        dns_client: SyncDnsClient,
+        address: &String,
+        port: &u16,
+        proxy_server: bool,
+    ) -> Result<Self> {
         let mut ips = {
-            dns_client
-                .read()
-                .await
-                .direct_lookup(address)
-                .map_err(|e| anyhow!("lookup {} failed: {}", address, e))
-                .await?
+            let client = dns_client.read().await;
+            let result = if proxy_server {
+                client.proxy_server_lookup(address).await
+            } else {
+                client.direct_lookup(address).await
+            };
+            result.map_err(|e| anyhow!("lookup {} failed: {}", address, e))?
         };
         match *crate::option::OUTBOUND_DIAL_ORDER {
             DialOrder::Ordered => ips.reverse(),

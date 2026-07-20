@@ -197,6 +197,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_server_lookup_reads_both_address_families() {
+        let client = new_client(vec!["direct:223.5.5.5"]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        client
+            .cache_insert(
+                "proxy.example",
+                true,
+                CacheEntry {
+                    ips: vec!["192.0.2.10".parse().unwrap(), "192.0.2.11".parse().unwrap()],
+                    deadline,
+                },
+            )
+            .await;
+        client
+            .cache_insert(
+                "proxy.example",
+                true,
+                CacheEntry {
+                    ips: vec![
+                        "2001:db8::10".parse().unwrap(),
+                        "2001:db8::11".parse().unwrap(),
+                    ],
+                    deadline,
+                },
+            )
+            .await;
+
+        assert_eq!(
+            client
+                .proxy_server_lookup(&"proxy.example".to_string())
+                .await
+                .unwrap(),
+            vec![
+                "192.0.2.10".parse::<IpAddr>().unwrap(),
+                "2001:db8::10".parse::<IpAddr>().unwrap(),
+                "192.0.2.11".parse::<IpAddr>().unwrap(),
+                "2001:db8::11".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn dns_reload_clears_resolver_scoped_cache() {
         let mut client = new_client(vec!["direct:223.5.5.5", "doh:proxy.example@1.1.1.1"]);
         client

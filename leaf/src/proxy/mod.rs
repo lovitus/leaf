@@ -405,7 +405,7 @@ pub async fn connect_stream_outbound(
             let dest = &sess.destination;
             trace!("connect stream direct dst={}", &dest);
             Ok(Some(
-                new_tcp_stream(dns_client, &dest.host(), &dest.port()).await?,
+                new_direct_tcp_stream(dns_client, &dest.host(), &dest.port()).await?,
             ))
         }
         _ => {
@@ -423,10 +423,28 @@ pub async fn connect_datagram_outbound(
     match handler.datagram()?.connect_addr() {
         OutboundConnect::Proxy(network, addr, port) => match network {
             Network::Udp => {
-                let socket = match addr.parse::<IpAddr>() {
-                    Ok(ip) if ip.is_loopback() => new_udp_socket(&SocketAddr::new(ip, 0)).await?,
-                    _ => new_udp_socket(&crate::option::UNSPECIFIED_BIND_ADDR).await?,
+                let resolved_ip = match addr.parse::<IpAddr>() {
+                    Ok(ip) => ip,
+                    Err(_) => dns_client
+                        .read()
+                        .await
+                        .proxy_server_lookup(&addr)
+                        .map_err(|e| {
+                            io::Error::other(format!("resolve proxy server {} failed: {}", addr, e))
+                        })
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| io::Error::other("proxy server has no address"))?,
                 };
+                let bind_ip = if resolved_ip.is_loopback() {
+                    resolved_ip
+                } else if resolved_ip.is_ipv4() {
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                } else {
+                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                };
+                let socket = new_udp_socket(&SocketAddr::new(bind_ip, 0)).await?;
                 Ok(Some(OutboundTransport::Datagram(Box::new(
                     DomainResolveOutboundDatagram::new(socket, dns_client.clone()),
                 ))))
@@ -470,9 +488,30 @@ pub async fn new_tcp_stream(
     address: &String,
     port: &u16,
 ) -> io::Result<AnyStream> {
-    let mut resolver = Resolver::new(dns_client.clone(), address, port)
-        .map_err(|e| io::Error::other(format!("resolve address failed: {}", e)))
-        .await?;
+    new_tcp_stream_with_role(dns_client, address, port, true).await
+}
+
+async fn new_direct_tcp_stream(
+    dns_client: SyncDnsClient,
+    address: &String,
+    port: &u16,
+) -> io::Result<AnyStream> {
+    new_tcp_stream_with_role(dns_client, address, port, false).await
+}
+
+async fn new_tcp_stream_with_role(
+    dns_client: SyncDnsClient,
+    address: &String,
+    port: &u16,
+    proxy_server: bool,
+) -> io::Result<AnyStream> {
+    let resolver = if proxy_server {
+        Resolver::new(dns_client.clone(), address, port).await
+    } else {
+        Resolver::new_direct(dns_client.clone(), address, port).await
+    };
+    let mut resolver =
+        resolver.map_err(|e| io::Error::other(format!("resolve address failed: {}", e)))?;
 
     let mut last_err = None;
 
@@ -480,7 +519,12 @@ pub async fn new_tcp_stream(
 
     while !done {
         let mut tasks = Vec::new();
-        for _ in 0..*option::OUTBOUND_DIAL_CONCURRENCY {
+        let dial_concurrency = if proxy_server {
+            (*option::OUTBOUND_DIAL_CONCURRENCY).max(2)
+        } else {
+            *option::OUTBOUND_DIAL_CONCURRENCY
+        };
+        for attempt_index in 0..dial_concurrency {
             let dial_addr = match resolver.next() {
                 Some(a) => a,
                 None => {
@@ -488,7 +532,18 @@ pub async fn new_tcp_stream(
                     break; // break and execute tasks if there're any
                 }
             };
-            let t = tcp_dial_task(dial_addr);
+            let t = async move {
+                if proxy_server && attempt_index > 0 {
+                    // Give the configured/default preferred family a small head
+                    // start, then race the alternate family instead of waiting for
+                    // the full connect timeout. This is scoped to proxy endpoints.
+                    tokio::time::sleep(Duration::from_millis(
+                        (*option::DNS_DUALSTACK_DELAY_MS).saturating_mul(attempt_index as u64),
+                    ))
+                    .await;
+                }
+                tcp_dial_task(dial_addr).await
+            };
             tasks.push(Box::pin(t));
         }
         if !tasks.is_empty() {

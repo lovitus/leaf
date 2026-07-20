@@ -1534,11 +1534,16 @@ impl DnsClient {
         result
     }
 
-    async fn get_cached(&self, host: &str, direct: bool) -> Result<Vec<IpAddr>> {
+    async fn get_cached_with_ipv6(
+        &self,
+        host: &str,
+        direct: bool,
+        enable_ipv6: bool,
+    ) -> Result<Vec<IpAddr>> {
         let mut cached_ips = Vec::new();
         let key = CacheKey::new(host, direct);
 
-        let fetch_order = match (*crate::option::ENABLE_IPV6, *crate::option::PREFER_IPV6) {
+        let fetch_order = match (enable_ipv6, *crate::option::PREFER_IPV6) {
             (true, true) => vec![&self.ipv6_cache, &self.ipv4_cache],
             (true, false) => vec![&self.ipv4_cache, &self.ipv6_cache],
             _ => vec![&self.ipv4_cache],
@@ -1567,6 +1572,12 @@ impl DnsClient {
         }
     }
 
+    #[cfg(test)]
+    async fn get_cached(&self, host: &str, direct: bool) -> Result<Vec<IpAddr>> {
+        self.get_cached_with_ipv6(host, direct, *crate::option::ENABLE_IPV6)
+            .await
+    }
+
     pub async fn lookup(&self, host: &String) -> Result<Vec<IpAddr>> {
         self._lookup(host, false).await
     }
@@ -1575,12 +1586,46 @@ impl DnsClient {
         self._lookup(host, true).await
     }
 
-    #[async_recursion]
-    pub async fn _lookup(&self, host: &String, is_direct: bool) -> Result<Vec<IpAddr>> {
-        self._lookup_inner(host, is_direct).await
+    pub async fn proxy_server_lookup(&self, host: &String) -> Result<Vec<IpAddr>> {
+        // Mihomo component/dialer/dialer.go::parseAddr keeps proxy server
+        // resolution separate from FakeIP through ProxyServerHostResolver.
+        // Leaf additionally asks both address families here because the proxy
+        // underlay is independent of the transparent TUN address-family policy.
+        // Ordinary application and DIRECT lookups continue to honor ENABLE_IPV6.
+        let ips = self._lookup_inner(host, true, true).await?;
+        let (preferred, alternate): (Vec<_>, Vec<_>) = if *crate::option::PREFER_IPV6 {
+            ips.into_iter().partition(IpAddr::is_ipv6)
+        } else {
+            ips.into_iter().partition(IpAddr::is_ipv4)
+        };
+        let mut preferred = preferred.into_iter();
+        let mut alternate = alternate.into_iter();
+        let mut ordered = Vec::new();
+        loop {
+            match (preferred.next(), alternate.next()) {
+                (None, None) => break,
+                (Some(ip), None) | (None, Some(ip)) => ordered.push(ip),
+                (Some(primary), Some(fallback)) => {
+                    ordered.push(primary);
+                    ordered.push(fallback);
+                }
+            }
+        }
+        Ok(ordered)
     }
 
-    async fn _lookup_inner(&self, host: &String, is_direct: bool) -> Result<Vec<IpAddr>> {
+    #[async_recursion]
+    pub async fn _lookup(&self, host: &String, is_direct: bool) -> Result<Vec<IpAddr>> {
+        self._lookup_inner(host, is_direct, *crate::option::ENABLE_IPV6)
+            .await
+    }
+
+    async fn _lookup_inner(
+        &self,
+        host: &String,
+        is_direct: bool,
+        enable_ipv6: bool,
+    ) -> Result<Vec<IpAddr>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
@@ -1596,7 +1641,10 @@ impl DnsClient {
         };
         let use_direct_servers = route.direct;
 
-        if let Ok(ips) = self.get_cached(host, use_direct_servers).await {
+        if let Ok(ips) = self
+            .get_cached_with_ipv6(host, use_direct_servers, enable_ipv6)
+            .await
+        {
             return Ok(ips);
         }
 
@@ -1632,7 +1680,7 @@ impl DnsClient {
             Err(e) => return Err(anyhow!("invalid domain name [{}]: {}", host, e)),
         };
 
-        if *crate::option::ENABLE_IPV6 {
+        if enable_ipv6 {
             let delay = Duration::from_millis(*crate::option::DNS_DUALSTACK_DELAY_MS);
             let mut a_fut = Box::pin(self.query_record_type(&route, &name, host, RecordType::A));
             let mut aaaa_fut =

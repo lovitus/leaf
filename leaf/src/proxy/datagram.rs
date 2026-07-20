@@ -123,7 +123,7 @@ impl OutboundDatagramSendHalf for DomainResolveOutboundDatagramSendHalf {
                     .1
                     .read()
                     .await
-                    .direct_lookup(domain)
+                    .proxy_server_lookup(domain)
                     .map_err(|e| io::Error::other(format!("lookup {} failed: {}", domain, e)))
                     .await?;
                 let ip = ips.first().ok_or_else(|| io::Error::other("no results"))?;
