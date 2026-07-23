@@ -53,6 +53,7 @@ message TunInboundSettings {
 	bool fake_dns_ipv6 = 13;
 	string fake_dns_ipv6_range = 14;
 	string fake_dns_range = 15;
+	optional bool packet_information = 16;
 }
 
 message CatInboundSettings {

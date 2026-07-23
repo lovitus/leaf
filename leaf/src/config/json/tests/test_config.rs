@@ -131,6 +131,65 @@ fn stable_failover_is_encoded_for_the_runtime() {
 }
 
 #[test]
+fn tun_packet_information_override_preserves_presence() {
+    let explicit = crate::config::json::from_string(
+        r#"{
+            "inbounds": [{
+                "tag": "tun",
+                "protocol": "tun",
+                "settings": {
+                    "fd": 3,
+                    "packetInformation": false,
+                    "tun2socks": "smoltcp"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let explicit_settings = crate::config::internal::TunInboundSettings::parse_from_bytes(
+        &explicit.inbounds[0].settings,
+    )
+    .unwrap();
+    assert_eq!(explicit_settings.packet_information, Some(false));
+
+    let omitted = crate::config::json::from_string(
+        r#"{
+            "inbounds": [{
+                "tag": "tun",
+                "protocol": "tun",
+                "settings": {
+                    "fd": 3,
+                    "tun2socks": "smoltcp"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let omitted_settings = crate::config::internal::TunInboundSettings::parse_from_bytes(
+        &omitted.inbounds[0].settings,
+    )
+    .unwrap();
+    assert_eq!(omitted_settings.packet_information, None);
+
+    let without_external_fd = crate::config::json::from_string(
+        r#"{
+            "inbounds": [{
+                "tag": "tun",
+                "protocol": "tun",
+                "settings": {
+                    "packetInformation": false,
+                    "tun2socks": "smoltcp"
+                }
+            }]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(without_external_fd
+        .to_string()
+        .contains("packetInformation requires an external fd"));
+}
+
+#[test]
 fn test_invalid_config() {
     // Missing protocol
     let json_str = r#"

@@ -632,6 +632,16 @@ pub fn new(
     let mut cfg = tun::Configuration::default();
     if settings.fd >= 0 {
         cfg.raw_fd(settings.fd);
+        #[cfg(target_os = "macos")]
+        if let Some(packet_information) = settings.packet_information {
+            // A native Darwin utun carries a four-byte AF header, while callers
+            // such as EasyTier may pass a packet-preserving AF_UNIX raw-IP
+            // bridge. Preserve the tun crate's utun default unless the external
+            // FD contract explicitly says otherwise.
+            cfg.platform_config(|platform| {
+                platform.packet_information(packet_information);
+            });
+        }
     } else if settings.auto {
         cfg.tun_name(&*option::DEFAULT_TUN_NAME)
             .address(&*option::DEFAULT_TUN_IPV4_ADDR)

@@ -120,6 +120,8 @@ pub struct MptpInboundSettings {}
 pub struct TunInboundSettings {
     pub auto: Option<bool>,
     pub fd: Option<i32>,
+    #[serde(rename = "packetInformation", alias = "packet_information")]
+    pub packet_information: Option<bool>,
     pub name: Option<String>,
     pub address: Option<String>,
     pub gateway: Option<String>,
@@ -649,7 +651,13 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         let fd = ext_settings.fd.unwrap_or(-1);
                         if fd >= 0 {
                             settings.fd = fd;
+                            settings.packet_information = ext_settings.packet_information;
                         } else {
+                            if ext_settings.packet_information.is_some() {
+                                return Err(anyhow::anyhow!(
+                                    "tun packetInformation requires an external fd"
+                                ));
+                            }
                             settings.fd = -1; // disable fd option
                             if let Some(ext_name) = &ext_settings.name {
                                 settings.name = ext_name.clone();

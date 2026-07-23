@@ -561,6 +561,8 @@ pub struct TunInboundSettings {
     pub fake_dns_ipv6_range: ::std::string::String,
     // @@protoc_insertion_point(field:TunInboundSettings.fake_dns_range)
     pub fake_dns_range: ::std::string::String,
+    // @@protoc_insertion_point(field:TunInboundSettings.packet_information)
+    pub packet_information: ::std::option::Option<bool>,
     // special fields
     // @@protoc_insertion_point(special_field:TunInboundSettings.special_fields)
     pub special_fields: ::protobuf::SpecialFields,
@@ -633,6 +635,9 @@ impl ::protobuf::Message for TunInboundSettings {
                 122 => {
                     self.fake_dns_range = is.read_string()?;
                 },
+                128 => {
+                    self.packet_information = ::std::option::Option::Some(is.read_bool()?);
+                },
                 tag => {
                     ::protobuf::rt::read_unknown_or_skip_group(tag, is, self.special_fields.mut_unknown_fields())?;
                 },
@@ -690,6 +695,9 @@ impl ::protobuf::Message for TunInboundSettings {
         if !self.fake_dns_range.is_empty() {
             my_size += ::protobuf::rt::string_size(15, &self.fake_dns_range);
         }
+        if let Some(v) = self.packet_information {
+            my_size += 2 + 1;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.special_fields.unknown_fields());
         self.special_fields.cached_size().set(my_size as u32);
         my_size
@@ -741,6 +749,9 @@ impl ::protobuf::Message for TunInboundSettings {
         if !self.fake_dns_range.is_empty() {
             os.write_string(15, &self.fake_dns_range)?;
         }
+        if let Some(v) = self.packet_information {
+            os.write_bool(16, v)?;
+        }
         os.write_unknown_fields(self.special_fields.unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -773,6 +784,7 @@ impl ::protobuf::Message for TunInboundSettings {
         self.fake_dns_ipv6 = false;
         self.fake_dns_ipv6_range.clear();
         self.fake_dns_range.clear();
+        self.packet_information = ::std::option::Option::None;
         self.special_fields.clear();
     }
 
@@ -793,6 +805,7 @@ impl ::protobuf::Message for TunInboundSettings {
             fake_dns_ipv6: false,
             fake_dns_ipv6_range: ::std::string::String::new(),
             fake_dns_range: ::std::string::String::new(),
+            packet_information: ::std::option::Option::None,
             special_fields: ::protobuf::SpecialFields::new(),
         };
         &instance

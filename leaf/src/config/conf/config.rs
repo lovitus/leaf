@@ -1059,6 +1059,7 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
             let mut settings = common::TunInboundSettings {
                 auto: None,
                 fd: None,
+                packet_information: None,
                 name: None,
                 address: None,
                 gateway: None,
