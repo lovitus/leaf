@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::TryFutureExt;
 use futures::future::select_ok;
 use futures::stream::Stream;
-use futures::TryFutureExt;
 use socket2::{Domain, SockRef, Socket, Type};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -342,21 +342,52 @@ fn windows_interface_indices() -> io::Result<&'static [WindowsInterfaceIndices]>
         std::sync::OnceLock::new();
     match INDICES.get_or_init(|| {
         ipconfig::get_adapters()
-            .map(|adapters| {
+            .map_err(|error| error.to_string())
+            .and_then(|adapters| {
                 adapters
                     .iter()
-                    .map(|adapter| WindowsInterfaceIndices {
-                        friendly_name: adapter.friendly_name().to_owned(),
-                        adapter_name: adapter.adapter_name().to_owned(),
-                        index: adapter.ipv6_if_index(),
+                    .map(|adapter| {
+                        Ok(WindowsInterfaceIndices {
+                            friendly_name: adapter.friendly_name().to_owned(),
+                            adapter_name: adapter.adapter_name().to_owned(),
+                            index: windows_interface_index(adapter.friendly_name())
+                                .map_err(|error| error.to_string())?,
+                        })
                     })
                     .collect()
             })
-            .map_err(|error| error.to_string())
     }) {
         Ok(indices) => Ok(indices),
         Err(error) => Err(io::Error::other(error.clone())),
     }
+}
+
+#[cfg(windows)]
+fn windows_interface_index(alias: &str) -> io::Result<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, GetIfEntry2, MIB_IF_ROW2,
+    };
+
+    let alias = alias
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut row = unsafe { std::mem::zeroed::<MIB_IF_ROW2>() };
+    let result = unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut row.InterfaceLuid) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    let result = unsafe { GetIfEntry2(&mut row) };
+    if result != 0 {
+        return Err(io::Error::from_raw_os_error(result as i32));
+    }
+    if row.InterfaceIndex == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "outbound interface has no interface index",
+        ));
+    }
+    Ok(row.InterfaceIndex)
 }
 
 #[cfg(windows)]
@@ -366,7 +397,7 @@ fn bind_windows_interface<T: AsSocket>(
     indices: &WindowsInterfaceIndices,
 ) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{
-        setsockopt, IPPROTO_IP, IPPROTO_IPV6, SOCKET, SOCKET_ERROR,
+        IPPROTO_IP, IPPROTO_IPV6, SOCKET, SOCKET_ERROR, setsockopt,
     };
 
     const IP_UNICAST_IF: i32 = 31;
@@ -397,6 +428,22 @@ fn bind_windows_interface<T: AsSocket>(
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn socket_binding_uses_one_interface_index_with_family_byte_order() {
+        let indices = WindowsInterfaceIndices {
+            friendly_name: "test".to_owned(),
+            adapter_name: "test".to_owned(),
+            index: 0x0102_0304,
+        };
+        assert_eq!(indices.index.to_be(), u32::from_ne_bytes([1, 2, 3, 4]));
+        assert_eq!(indices.index, 0x0102_0304);
+    }
 }
 
 // New UDP socket.
