@@ -21,7 +21,7 @@ use std::os::unix::io::AsFd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::io::AsRawFd;
 #[cfg(windows)]
-use std::os::windows::io::AsSocket;
+use std::os::windows::io::{AsRawSocket, AsSocket};
 #[cfg(target_os = "android")]
 use {
     std::os::unix::io::{AsRawFd, RawFd},
@@ -165,7 +165,12 @@ trait BindSocket: AsFd {
     fn bind(&self, bind_addr: &SocketAddr) -> io::Result<()>;
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+trait BindSocket: AsSocket {
+    fn bind(&self, bind_addr: &SocketAddr) -> io::Result<()>;
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 trait BindSocket {
     fn bind(&self, bind_addr: &SocketAddr) -> io::Result<()>;
 }
@@ -226,6 +231,24 @@ async fn bind_socket<T: BindSocket>(socket: &T, indicator: &SocketAddr) -> io::R
     for bind in option::OUTBOUND_BINDS.iter() {
         match bind {
             OutboundBind::Interface(iface) => {
+                #[cfg(windows)]
+                {
+                    let indices = windows_interface_indices()?
+                        .iter()
+                        .find(|indices| {
+                            indices.friendly_name.eq_ignore_ascii_case(iface)
+                                || indices.adapter_name.eq_ignore_ascii_case(iface)
+                        })
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("outbound interface {iface:?} was not found"),
+                            )
+                        })?;
+                    bind_windows_interface(socket, indicator, indices)?;
+                    debug!("socket bind {}", iface);
+                    return Ok(());
+                }
                 #[cfg(target_os = "macos")]
                 unsafe {
                     let ifa = CString::new(iface.as_bytes()).unwrap();
@@ -275,7 +298,7 @@ async fn bind_socket<T: BindSocket>(socket: &T, indicator: &SocketAddr) -> io::R
                     debug!("socket bind {}", iface);
                     return Ok(());
                 }
-                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
                 {
                     let _ = iface;
                     return Err(io::Error::new(
@@ -304,6 +327,78 @@ async fn bind_socket<T: BindSocket>(socket: &T, indicator: &SocketAddr) -> io::R
             "could not bind to any address or interface",
         )
     }))
+}
+
+#[cfg(windows)]
+struct WindowsInterfaceIndices {
+    friendly_name: String,
+    adapter_name: String,
+    ipv4: u32,
+    ipv6: u32,
+}
+
+#[cfg(windows)]
+fn windows_interface_indices() -> io::Result<&'static [WindowsInterfaceIndices]> {
+    static INDICES: std::sync::OnceLock<Result<Vec<WindowsInterfaceIndices>, String>> =
+        std::sync::OnceLock::new();
+    match INDICES.get_or_init(|| {
+        ipconfig::get_adapters()
+            .map(|adapters| {
+                adapters
+                    .iter()
+                    .map(|adapter| WindowsInterfaceIndices {
+                        friendly_name: adapter.friendly_name().to_owned(),
+                        adapter_name: adapter.adapter_name().to_owned(),
+                        ipv4: adapter.ipv4_if_index(),
+                        ipv6: adapter.ipv6_if_index(),
+                    })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(indices) => Ok(indices),
+        Err(error) => Err(io::Error::other(error.clone())),
+    }
+}
+
+#[cfg(windows)]
+fn bind_windows_interface<T: AsSocket>(
+    socket: &T,
+    indicator: &SocketAddr,
+    indices: &WindowsInterfaceIndices,
+) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IP, IPPROTO_IPV6, SOCKET, SOCKET_ERROR,
+    };
+
+    const IP_UNICAST_IF: i32 = 31;
+    const IPV6_UNICAST_IF: i32 = 31;
+
+    let (level, option, index) = if indicator.is_ipv4() {
+        // Windows expects IP_UNICAST_IF's interface index in network byte order.
+        (IPPROTO_IP, IP_UNICAST_IF, indices.ipv4.to_be())
+    } else {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, indices.ipv6)
+    };
+    if index == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "outbound interface has no index for the requested address family",
+        ));
+    }
+    let result = unsafe {
+        setsockopt(
+            socket.as_socket().as_raw_socket() as SOCKET,
+            level,
+            option,
+            (&index as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    };
+    if result == SOCKET_ERROR {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 // New UDP socket.

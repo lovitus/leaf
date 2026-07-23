@@ -514,7 +514,7 @@ pub fn start(rt_id: RuntimeId, opts: StartOptions) -> Result<(), Error> {
 
     #[cfg(all(feature = "inbound-tun", target_os = "windows"))]
     {
-        std::env::set_var("OUTBOUND_INTERFACE", winsys::get_default_interface_ips());
+        winsys::set_default_outbound_interface_if_absent();
     }
 
     #[cfg(feature = "inbound-tun")]

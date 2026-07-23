@@ -617,14 +617,10 @@ pub fn new(
 
     #[cfg(target_os = "windows")]
     {
-        // Before the creation of WinTun adapter, determine the bind address
-        // for traffic from leaf to escape the WinTun adapter.
-        use std::net::UdpSocket;
-        let s = UdpSocket::bind("0.0.0.0:0")?;
-        s.connect("1.1.1.1:53")?;
-        let bind_addr = s.local_addr()?.ip().to_string();
-        std::env::set_var("OUTBOUND_INTERFACE", &bind_addr);
-        tracing::info!("set OUTBOUND_INTERFACE={}", bind_addr);
+        // Preserve an explicitly selected interface. This lets embedders bind
+        // every outbound socket below another Windows TUN instead of deriving
+        // the route from whichever VPN currently owns the default route.
+        crate::winsys::set_default_outbound_interface_if_absent();
     }
 
     let settings = TunInboundSettings::parse_from_bytes(&inbound.settings)?;

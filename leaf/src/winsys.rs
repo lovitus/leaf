@@ -1,5 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+pub fn set_default_outbound_interface_if_absent() {
+    if std::env::var("OUTBOUND_INTERFACE").is_ok_and(|value| !value.trim().is_empty()) {
+        return;
+    }
+    std::env::set_var("OUTBOUND_INTERFACE", get_default_interface_ips());
+}
+
 pub fn get_default_interface_ips() -> String {
     let adapters = match ipconfig::get_adapters() {
         Ok(adapters) => adapters,
