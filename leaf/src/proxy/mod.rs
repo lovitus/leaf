@@ -333,8 +333,7 @@ async fn bind_socket<T: BindSocket>(socket: &T, indicator: &SocketAddr) -> io::R
 struct WindowsInterfaceIndices {
     friendly_name: String,
     adapter_name: String,
-    ipv4: u32,
-    ipv6: u32,
+    index: u32,
 }
 
 #[cfg(windows)]
@@ -349,8 +348,7 @@ fn windows_interface_indices() -> io::Result<&'static [WindowsInterfaceIndices]>
                     .map(|adapter| WindowsInterfaceIndices {
                         friendly_name: adapter.friendly_name().to_owned(),
                         adapter_name: adapter.adapter_name().to_owned(),
-                        ipv4: adapter.ipv4_if_index(),
-                        ipv6: adapter.ipv6_if_index(),
+                        index: adapter.ipv6_if_index(),
                     })
                     .collect()
             })
@@ -376,9 +374,9 @@ fn bind_windows_interface<T: AsSocket>(
 
     let (level, option, index) = if indicator.is_ipv4() {
         // Windows expects IP_UNICAST_IF's interface index in network byte order.
-        (IPPROTO_IP, IP_UNICAST_IF, indices.ipv4.to_be())
+        (IPPROTO_IP, IP_UNICAST_IF, indices.index.to_be())
     } else {
-        (IPPROTO_IPV6, IPV6_UNICAST_IF, indices.ipv6)
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, indices.index)
     };
     if index == 0 {
         return Err(io::Error::new(
